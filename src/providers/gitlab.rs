@@ -45,6 +45,10 @@ const MAX_GITLAB_ERROR_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const MAX_GITLAB_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GITLAB_REQUEST_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GITLAB_CONTEXT_ITEMS: usize = 4096;
+const MAX_GITLAB_REQUEST_JSON_DEPTH: usize = 128;
+// Every serialized JSON node occupies at least one byte. This work bound
+// cannot reject a value that fits the existing request text allowance.
+const MAX_GITLAB_REQUEST_JSON_NODES: usize = MAX_GITLAB_REQUEST_TEXT_BYTES;
 const MAX_GITLAB_HEADER_BYTES: usize = 64 * 1024;
 const MAX_GITLAB_HEADER_COUNT: usize = 100;
 
@@ -529,7 +533,14 @@ fn text_block_bytes<'a>(blocks: impl Iterator<Item = &'a ContentBlock>) -> usize
     for block in blocks {
         let len = match block {
             ContentBlock::Text(text) => text.text.len(),
-            ContentBlock::Media(media) => media.placeholder().len(),
+            ContentBlock::Media(media) => "[media omitted: "
+                .len()
+                .saturating_add(media.name.as_deref().unwrap_or("unnamed").len())
+                .saturating_add(", ".len())
+                .saturating_add(media.mime_type.len())
+                .saturating_add(", ".len())
+                .saturating_add(crate::model::format_media_size(media.decoded_size_bytes()).len())
+                .saturating_add("]".len()),
             _ => continue,
         };
         if text_blocks > 0 {
@@ -559,6 +570,188 @@ fn charge_request_text(total: &mut usize, bytes: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Count the serialized form without first allocating it. The surrounding
+/// request shares this budget with ordinary text and framing.
+struct RequestTextCounter<'a> {
+    total: &'a mut usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for RequestTextCounter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if buffer.len() > MAX_GITLAB_REQUEST_TEXT_BYTES.saturating_sub(*self.total) {
+            self.exceeded = true;
+            return Err(std::io::Error::other(
+                "GitLab request text exceeds configured limit",
+            ));
+        }
+        *self.total += buffer.len();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn charge_request_json<T: Serialize + ?Sized>(total: &mut usize, value: &T) -> Result<()> {
+    let mut writer = RequestTextCounter {
+        total,
+        exceeded: false,
+    };
+    if let Err(err) = serde_json::to_writer(&mut writer, value) {
+        if writer.exceeded {
+            return Err(Error::provider(
+                "gitlab",
+                format!(
+                    "GitLab Chat request text exceeds the {MAX_GITLAB_REQUEST_TEXT_BYTES}-byte limit"
+                ),
+            ));
+        }
+        return Err(Error::provider(
+            "gitlab",
+            format!("Failed to serialize request text: {err}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Programmatically supplied schemas and arguments need not have passed
+/// serde_json's deserialization depth guard. Inspect borrowed nodes before
+/// recursive serialization or cloning; this traversal is itself depth bounded.
+fn validate_request_json_shape(
+    value: &serde_json::Value,
+    depth: usize,
+    remaining_nodes: &mut usize,
+) -> Result<()> {
+    if depth > MAX_GITLAB_REQUEST_JSON_DEPTH {
+        return Err(Error::provider(
+            "gitlab",
+            format!(
+                "GitLab Chat request exceeds the {MAX_GITLAB_REQUEST_JSON_DEPTH}-level JSON nesting limit"
+            ),
+        ));
+    }
+    *remaining_nodes = remaining_nodes.checked_sub(1).ok_or_else(|| {
+        Error::provider(
+            "gitlab",
+            format!(
+                "GitLab Chat request exceeds the {MAX_GITLAB_REQUEST_JSON_NODES}-node JSON limit"
+            ),
+        )
+    })?;
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_request_json_shape(item, depth + 1, remaining_nodes)?;
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for item in fields.values() {
+                validate_request_json_shape(item, depth + 1, remaining_nodes)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn charge_prompt_tool_instructions(
+    total: &mut usize,
+    tools: &[crate::provider::ToolDef],
+    remaining_nodes: &mut usize,
+) -> Result<()> {
+    if tools.is_empty() {
+        return Ok(());
+    }
+    #[derive(Serialize)]
+    struct BorrowedTool<'a> {
+        description: &'a str,
+        name: &'a str,
+        parameters: &'a serde_json::Value,
+    }
+
+    charge_request_text(
+        total,
+        crate::provider::PROMPT_TOOL_INSTRUCTIONS_OVERHEAD_BYTES + 2,
+    )?;
+    for (index, tool) in tools.iter().enumerate() {
+        if index > 0 {
+            charge_request_text(total, 1)?;
+        }
+        validate_request_json_shape(&tool.parameters, 0, remaining_nodes)?;
+        charge_request_json(
+            total,
+            &BorrowedTool {
+                description: &tool.description,
+                name: &tool.name,
+                parameters: &tool.parameters,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn charge_assistant_text(
+    total: &mut usize,
+    assistant: &AssistantMessage,
+    remaining_nodes: &mut usize,
+) -> Result<()> {
+    let mut has_part = false;
+    for block in &assistant.content {
+        let included = match block {
+            ContentBlock::Text(text) => !text.text.trim().is_empty(),
+            ContentBlock::ToolCall(_) => true,
+            _ => false,
+        };
+        if !included {
+            continue;
+        }
+        charge_request_text(total, if has_part { 1 } else { "[Assistant]: ".len() })?;
+        has_part = true;
+        match block {
+            ContentBlock::Text(text) => charge_request_text(total, text.text.len())?,
+            ContentBlock::ToolCall(call) => {
+                validate_request_json_shape(&call.arguments, 0, remaining_nodes)?;
+                charge_request_text(
+                    total,
+                    crate::provider::PI_TOOL_CALL_OPEN.len()
+                        + r#"{"id":,"name":,"arguments":}"#.len()
+                        + crate::provider::PI_TOOL_CALL_CLOSE.len(),
+                )?;
+                charge_request_json(total, &call.id)?;
+                charge_request_json(total, &call.name)?;
+                charge_request_json(total, &call.arguments)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn charge_tool_result_text(
+    total: &mut usize,
+    tool_result: &crate::model::ToolResultMessage,
+) -> Result<()> {
+    charge_request_text(
+        total,
+        "[ToolResult id="
+            .len()
+            .saturating_add(tool_result.tool_call_id.len())
+            .saturating_add(" name=".len())
+            .saturating_add(tool_result.tool_name.len())
+            .saturating_add(" is_error=".len())
+            .saturating_add(if tool_result.is_error { 4 } else { 5 })
+            .saturating_add("]: ".len())
+            .saturating_add(text_block_bytes(
+                tool_result
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::Text(_))),
+            )),
+    )
 }
 
 fn push_context_item(
@@ -769,6 +962,7 @@ impl GitLabProvider {
             ));
         }
         let mut request_text_bytes = 0usize;
+        let mut remaining_json_nodes = MAX_GITLAB_REQUEST_JSON_NODES;
         let has_trailing_tool_turns = context.messages[primary_index + 1..]
             .iter()
             .any(|msg| matches!(msg, Message::Assistant(_) | Message::ToolResult(_)));
@@ -791,9 +985,13 @@ impl GitLabProvider {
         }
 
         if !context.tools.is_empty() {
+            charge_prompt_tool_instructions(
+                &mut request_text_bytes,
+                &context.tools,
+                &mut remaining_json_nodes,
+            )?;
             let tool_instructions =
                 crate::provider::format_prompt_tool_instructions(&context.tools);
-            charge_request_text(&mut request_text_bytes, tool_instructions.len())?;
             push_context_item(
                 &mut additional_context,
                 GitLabContextItem {
@@ -821,6 +1019,11 @@ impl GitLabProvider {
                     custom.content.clone()
                 }
                 Message::Assistant(asst_msg) => {
+                    charge_assistant_text(
+                        &mut request_text_bytes,
+                        asst_msg,
+                        &mut remaining_json_nodes,
+                    )?;
                     let mut parts = Vec::new();
                     for block in &asst_msg.content {
                         match block {
@@ -846,7 +1049,6 @@ impl GitLabProvider {
                     let text = parts.join("\n");
                     if !text.trim().is_empty() {
                         let rendered = format!("[Assistant]: {text}");
-                        charge_request_text(&mut request_text_bytes, rendered.len())?;
                         push_context_item(
                             &mut additional_context,
                             GitLabContextItem {
@@ -859,6 +1061,7 @@ impl GitLabProvider {
                     continue;
                 }
                 Message::ToolResult(tool_result) => {
+                    charge_tool_result_text(&mut request_text_bytes, tool_result)?;
                     let body = tool_result
                         .content
                         .iter()
@@ -872,7 +1075,6 @@ impl GitLabProvider {
                         "[ToolResult id={} name={} is_error={}]: {}",
                         tool_result.tool_call_id, tool_result.tool_name, tool_result.is_error, body
                     );
-                    charge_request_text(&mut request_text_bytes, rendered.len())?;
                     push_context_item(
                         &mut additional_context,
                         GitLabContextItem {
@@ -1793,6 +1995,310 @@ mod tests {
         assert!(diagnostic.contains(r"\u{202e}"));
         assert!(diagnostic.contains(r"\u{2028}"));
         assert!(diagnostic.contains(r"\u{2029}"));
+    }
+
+    fn preflight_assistant(content: Vec<ContentBlock>) -> AssistantMessage {
+        AssistantMessage {
+            content,
+            api: "gitlab-chat".to_string(),
+            provider: "gitlab".to_string(),
+            model: "model".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        }
+    }
+
+    fn nested_request_json(depth: usize) -> serde_json::Value {
+        let mut value = serde_json::json!({});
+        for _ in 0..depth {
+            value = serde_json::Value::Object(serde_json::Map::from_iter([(
+                "child".to_string(),
+                value,
+            )]));
+        }
+        value
+    }
+
+    #[test]
+    fn test_gitlab_tool_preflight_matches_escaped_catalog_and_exact_limit() {
+        let tools = vec![
+            ToolDef {
+                name: "echo\"\n🦀".to_string(),
+                description: "quoted \"value\"\t\\\u{0}".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"text": {"enum": ["é", "\u{1f}", "line\nbreak"]}},
+                    "required": ["text"]
+                }),
+            },
+            tool_definition("second"),
+        ];
+        let rendered = crate::provider::format_prompt_tool_instructions(&tools);
+        let mut total = 0;
+        let mut nodes = MAX_GITLAB_REQUEST_JSON_NODES;
+        charge_prompt_tool_instructions(&mut total, &tools, &mut nodes).expect("count catalog");
+        assert_eq!(total, rendered.len());
+
+        let mut exact = MAX_GITLAB_REQUEST_TEXT_BYTES - rendered.len();
+        charge_prompt_tool_instructions(&mut exact, &tools, &mut nodes)
+            .expect("exact shared text limit");
+        assert_eq!(exact, MAX_GITLAB_REQUEST_TEXT_BYTES);
+        let mut over = MAX_GITLAB_REQUEST_TEXT_BYTES - rendered.len() + 1;
+        let error = charge_prompt_tool_instructions(&mut over, &tools, &mut nodes)
+            .expect_err("escaped catalog must share the remaining request budget");
+        assert!(error.to_string().contains("request text exceeds"));
+        let mut empty = MAX_GITLAB_REQUEST_TEXT_BYTES;
+        charge_prompt_tool_instructions(&mut empty, &[], &mut nodes)
+            .expect("no tools add no framing");
+        assert_eq!(empty, MAX_GITLAB_REQUEST_TEXT_BYTES);
+    }
+
+    #[test]
+    fn test_gitlab_history_preflight_matches_rendered_text_and_exact_limit() {
+        let assistant = preflight_assistant(vec![
+            ContentBlock::Text(TextContent::new(" \n\t ")),
+            ContentBlock::Text(TextContent::new("preface\n🦀")),
+            ContentBlock::ToolCall(crate::model::ToolCall {
+                id: "call\"\n".to_string(),
+                name: "echo\\name".to_string(),
+                arguments: serde_json::json!({"text": "\u{0}\té", "nested": [true, null]}),
+                thought_signature: None,
+            }),
+            ContentBlock::Text(TextContent::new("tail")),
+        ]);
+        for is_error in [false, true] {
+            let result = crate::model::ToolResultMessage {
+                tool_call_id: "call\"\n".to_string(),
+                tool_name: "echo\\name".to_string(),
+                content: vec![
+                    ContentBlock::Text(TextContent::new("")),
+                    ContentBlock::Image(ImageContent {
+                        data: "ignored".to_string(),
+                        mime_type: "image/png".to_string(),
+                    }),
+                    ContentBlock::Text(TextContent::new("line\n🦀")),
+                    ContentBlock::Text(TextContent::new("")),
+                ],
+                details: None,
+                is_error,
+                timestamp: 0,
+            };
+            let context = Context::owned(
+                None,
+                vec![
+                    Message::User(UserMessage {
+                        content: UserContent::Text("hello".to_string()),
+                        timestamp: 0,
+                    }),
+                    Message::assistant(assistant.clone()),
+                    Message::tool_result(result.clone()),
+                ],
+                Vec::new(),
+            );
+            let request = GitLabProvider::build_request(&context).expect("valid history");
+            let assistant_bytes = request.additional_context[1].content.len();
+            let result_bytes = request.additional_context[2].content.len();
+
+            let mut counted = 0;
+            let mut nodes = MAX_GITLAB_REQUEST_JSON_NODES;
+            charge_assistant_text(&mut counted, &assistant, &mut nodes).expect("count assistant");
+            assert_eq!(counted, assistant_bytes);
+            charge_tool_result_text(&mut counted, &result).expect("count tool result");
+            assert_eq!(counted, assistant_bytes + result_bytes);
+
+            let mut exact = MAX_GITLAB_REQUEST_TEXT_BYTES - assistant_bytes - result_bytes;
+            charge_assistant_text(&mut exact, &assistant, &mut nodes).expect("admit assistant");
+            charge_tool_result_text(&mut exact, &result).expect("exact result limit");
+            assert_eq!(exact, MAX_GITLAB_REQUEST_TEXT_BYTES);
+            let error = charge_tool_result_text(&mut exact, &result)
+                .expect_err("the next result must not allocate beyond the shared limit");
+            assert!(error.to_string().contains("request text exceeds"));
+        }
+    }
+
+    #[test]
+    fn test_gitlab_programmatic_json_depth_and_node_limits_precede_serialization() {
+        let accepted = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH);
+        let mut remaining = MAX_GITLAB_REQUEST_JSON_NODES;
+        validate_request_json_shape(&accepted, 0, &mut remaining).expect("exact nesting limit");
+        let too_deep = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH + 1);
+        let error = validate_request_json_shape(&too_deep, 0, &mut remaining)
+            .expect_err("recursive serialization must never see excess depth");
+        assert!(error.to_string().contains("JSON nesting limit"));
+        let nodes = serde_json::json!([null, null]);
+        let mut remaining = 3;
+        validate_request_json_shape(&nodes, 0, &mut remaining).expect("exact node budget");
+        assert_eq!(remaining, 0);
+        let mut remaining = 2;
+        let error = validate_request_json_shape(&nodes, 0, &mut remaining)
+            .expect_err("borrowed traversal must stop at its node budget");
+        assert!(error.to_string().contains("node JSON limit"));
+    }
+
+    #[test]
+    fn test_gitlab_media_preflight_counts_only_the_rendered_placeholder() {
+        for name in [None, Some("clip, 🦀".to_string())] {
+            for data in ["", "AA==", "AAAAAA== \n"] {
+                let media = crate::model::MediaContent {
+                    data: data.to_string(),
+                    mime_type: "video/mp4".to_string(),
+                    name: name.clone(),
+                };
+                let content = UserContent::Blocks(vec![
+                    ContentBlock::Text(TextContent::new("before")),
+                    ContentBlock::Media(media),
+                    ContentBlock::Text(TextContent::new("")),
+                ]);
+                assert_eq!(
+                    user_content_text_bytes(&content),
+                    user_content_text(&content).len()
+                );
+            }
+        }
+    }
+
+    fn inadmissible_context(field: &str) -> Context<'static> {
+        let oversized = match field {
+            "schema" | "assistant_arguments" => {
+                "\u{0}".repeat(MAX_GITLAB_REQUEST_TEXT_BYTES / 6 + 1)
+            }
+            "schema_depth" | "assistant_depth" => String::new(),
+            _ => "x".repeat(MAX_GITLAB_REQUEST_TEXT_BYTES + 1),
+        };
+        let mut tool = tool_definition("echo");
+        let mut call = crate::model::ToolCall {
+            id: "call".to_string(),
+            name: "echo".to_string(),
+            arguments: serde_json::json!({}),
+            thought_signature: None,
+        };
+        let mut assistant_text = "answer".to_string();
+        let mut result = crate::model::ToolResultMessage {
+            tool_call_id: "call".to_string(),
+            tool_name: "echo".to_string(),
+            content: vec![ContentBlock::Text(TextContent::new("result"))],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        };
+        let mut media = crate::model::MediaContent {
+            data: "AA==".to_string(),
+            mime_type: "video/mp4".to_string(),
+            name: None,
+        };
+        match field {
+            "schema" => tool.parameters = serde_json::json!({"description": oversized}),
+            "tool_name" => tool.name = oversized,
+            "tool_description" => tool.description = oversized,
+            "assistant_text" => assistant_text = oversized,
+            "assistant_id" => call.id = oversized,
+            "assistant_name" => call.name = oversized,
+            "assistant_arguments" => call.arguments = serde_json::json!({"text": oversized}),
+            "tool_result_id" => result.tool_call_id = oversized,
+            "tool_result_name" => result.tool_name = oversized,
+            "tool_result_text" => {
+                result.content = vec![ContentBlock::Text(TextContent::new(oversized))];
+            }
+            "media_name" => media.name = Some(oversized),
+            "media_mime" => media.mime_type = oversized,
+            "schema_depth" => {
+                tool.parameters = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH + 1);
+            }
+            "assistant_depth" => {
+                call.arguments = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH + 1);
+            }
+            _ => panic!("unknown fixture field"),
+        }
+        Context::owned(
+            None,
+            vec![
+                Message::User(UserMessage {
+                    content: UserContent::Blocks(vec![ContentBlock::Media(media)]),
+                    timestamp: 0,
+                }),
+                Message::assistant(preflight_assistant(vec![
+                    ContentBlock::Text(TextContent::new(assistant_text)),
+                    ContentBlock::ToolCall(call),
+                ])),
+                Message::tool_result(result),
+                Message::User(UserMessage {
+                    content: UserContent::Text("continue".to_string()),
+                    timestamp: 1,
+                }),
+            ],
+            vec![tool],
+        )
+    }
+
+    #[test]
+    fn test_gitlab_context_limits_fail_before_hooks_and_network_io() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for field in [
+            "schema",
+            "tool_name",
+            "tool_description",
+            "assistant_text",
+            "assistant_id",
+            "assistant_name",
+            "assistant_arguments",
+            "tool_result_id",
+            "tool_result_name",
+            "tool_result_text",
+            "media_name",
+            "media_mime",
+            "schema_depth",
+            "assistant_depth",
+        ] {
+            let context = inadmissible_context(field);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind admission probe");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking admission probe");
+            let provider = GitLabProvider::new("model").with_base_url(format!(
+                "http://{}",
+                listener.local_addr().expect("admission probe address")
+            ));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hook_calls = Arc::clone(&calls);
+            let options = StreamOptions {
+                api_key: Some("test-token".to_string()),
+                before_provider_request: Some(crate::provider::BeforeProviderRequestHook::new(
+                    move |_| {
+                        hook_calls.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { None })
+                    },
+                )),
+                ..StreamOptions::default()
+            };
+            let error = runtime
+                .block_on(provider.stream_with_timeout(
+                    &context,
+                    &options,
+                    Some(Duration::from_secs(1)),
+                ))
+                .map(|_| ())
+                .expect_err("invalid context must fail admission")
+                .to_string();
+            let expected = if field.ends_with("_depth") {
+                "JSON nesting limit"
+            } else {
+                "request text exceeds"
+            };
+            assert!(error.contains(expected), "{field}: {error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{field}");
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+                "{field}"
+            );
+        }
     }
 
     #[test]

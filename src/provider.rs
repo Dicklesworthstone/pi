@@ -932,6 +932,21 @@ pub struct ToolDef {
 pub(crate) const PI_TOOL_CALL_OPEN: &str = "<pi_tool_call>";
 pub(crate) const PI_TOOL_CALL_CLOSE: &str = "</pi_tool_call>";
 
+const PROMPT_TOOL_INSTRUCTIONS_PREFIX: &str =
+    "You have access to the following local tools (JSON Schema):\n";
+const PROMPT_TOOL_INSTRUCTIONS_BEFORE_CALL: &str =
+    "\n\nWhen you need to invoke one or more tools, emit each invocation inside an exact `";
+const PROMPT_TOOL_INSTRUCTIONS_EXAMPLE: &str =
+    "{\"id\":\"call_1\",\"name\":\"<tool_name>\",\"arguments\":{...}}";
+const PROMPT_TOOL_INSTRUCTIONS_AFTER_CALL: &str = "` tag with valid JSON matching the tool's `parameters` schema, then stop and wait for the tool result.";
+pub(crate) const PROMPT_TOOL_INSTRUCTIONS_OVERHEAD_BYTES: usize = PROMPT_TOOL_INSTRUCTIONS_PREFIX
+    .len()
+    + PROMPT_TOOL_INSTRUCTIONS_BEFORE_CALL.len()
+    + PI_TOOL_CALL_OPEN.len()
+    + PROMPT_TOOL_INSTRUCTIONS_EXAMPLE.len()
+    + PI_TOOL_CALL_CLOSE.len()
+    + PROMPT_TOOL_INSTRUCTIONS_AFTER_CALL.len();
+
 pub(crate) fn format_prompt_tool_instructions(tools: &[ToolDef]) -> String {
     if tools.is_empty() {
         return String::new();
@@ -950,10 +965,9 @@ pub(crate) fn format_prompt_tool_instructions(tools: &[ToolDef]) -> String {
     )
     .unwrap_or_else(|_| "[]".to_string());
     format!(
-        "You have access to the following local tools (JSON Schema):\n{catalog}\n\n\
-         When you need to invoke one or more tools, emit each invocation inside an exact \
-         `{PI_TOOL_CALL_OPEN}{{\"id\":\"call_1\",\"name\":\"<tool_name>\",\"arguments\":{{...}}}}{PI_TOOL_CALL_CLOSE}` \
-         tag with valid JSON matching the tool's `parameters` schema, then stop and wait for the tool result."
+        "{PROMPT_TOOL_INSTRUCTIONS_PREFIX}{catalog}{PROMPT_TOOL_INSTRUCTIONS_BEFORE_CALL}\
+         {PI_TOOL_CALL_OPEN}{PROMPT_TOOL_INSTRUCTIONS_EXAMPLE}{PI_TOOL_CALL_CLOSE}\
+         {PROMPT_TOOL_INSTRUCTIONS_AFTER_CALL}"
     )
 }
 

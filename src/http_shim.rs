@@ -160,6 +160,11 @@ class IncomingMessage extends Readable {
     this._reader = null;
     this._bodyStream = null;
     this._bodyCancelled = false;
+    this._bodyCancellation = null;
+    this._bodyDelivery = null;
+    this._bodyDeliveryDone = true;
+    this._cleanupPending = false;
+    this._closeFailure = null;
     this._cancelRequest = null;
     this._closeRequest = null;
     this.complete = false;
@@ -192,8 +197,12 @@ class IncomingMessage extends Readable {
     if (!this._destroyed) this._finish();
   }
 
-  _close() {
+  _close(error = null) {
     if (this._closed) return false;
+    this._closeFailure = this._closeFailure || this.errored || error;
+    // An end/error observer can call destroy() reentrantly. Its outer emit
+    // must not publish close before the body cancellation owner has settled.
+    if (this._cleanupPending || !this._bodyDeliveryDone) return false;
     this._closed = true;
     this.closed = true;
     this.destroyed = true;
@@ -203,12 +212,12 @@ class IncomingMessage extends Readable {
     this._cancelRequest = null;
     const closeRequest = this._closeRequest;
     this._closeRequest = null;
-    let failure = null;
+    let failure = this._closeFailure;
     let emitted = false;
     try {
       emitted = HttpEventEmitter.prototype.emit.call(this, 'close');
     } catch (error) {
-      failure = error;
+      failure = failure || error;
     } finally {
       if (closeRequest) closeRequest(failure);
     }
@@ -223,11 +232,43 @@ class IncomingMessage extends Readable {
   }
 
   _cancelBody(error) {
-    if (this.complete || this._bodyCancelled) return;
+    if (this._bodyCancelled) return this._bodyCancellation;
+    if (this.complete) return null;
     const source = this._reader || this._bodyStream;
-    if (!source) return;
+    if (!source) return null;
     this._bodyCancelled = true;
-    try { Promise.resolve(source.cancel(error)).catch(() => {}); } catch (_) {}
+    let resolve, reject;
+    this._bodyCancellation = new Promise((yes, no) => { resolve = yes; reject = no; });
+    // Install the shared acknowledgement before calling a foreign cancel hook,
+    // which may reenter request/response destruction.
+    this._bodyCancellation.catch(() => {});
+    try { resolve(source.cancel(error)); } catch (cause) { reject(cause); }
+    return this._bodyCancellation;
+  }
+
+  _destroy(error, callback) {
+    const cancellation = this._cancelBody(error);
+    const delivery = this._bodyDelivery;
+    const finish = failure => {
+      this._cleanupPending = false;
+      let observerFailure = null;
+      try { callback(error || failure); }
+      catch (cause) { observerFailure = cause; }
+      finally { this._close(observerFailure); }
+    };
+    if (!cancellation && !delivery) { finish(null); return; }
+    this._cleanupPending = true;
+    const asError = cause => cause instanceof Error ? cause : new Error(String(cause));
+    Promise.resolve(cancellation).then(() => null, asError).then(async failure => {
+      // A cancelled read may settle before cancel() acknowledges producer
+      // cleanup. Conversely, cancel may settle before an admitted read does.
+      // Both owners, including reader.releaseLock(), precede close.
+      const deliveryFailure = this._bodyDelivery ? await this._bodyDelivery : null;
+      finish(failure || deliveryFailure);
+    }).catch(cause => {
+      this._cleanupPending = false;
+      this._close(asError(cause));
+    });
   }
 
   destroy(error) {
@@ -235,25 +276,27 @@ class IncomingMessage extends Readable {
     this._destroyed = true;
     this._cancelBody(error);
     // Latch before invoking the request: request.destroy() may re-enter here.
-    // Even throwing error/close listeners cannot skip readable or body cleanup.
+    // The shared Readable _destroy callback owns terminal acknowledgement.
     try {
       if ((error || !this.complete) && this._cancelRequest) this._cancelRequest(error);
     } finally {
-      try { super.destroy(error); } finally { this._close(); }
+      super.destroy(error);
     }
     return this;
   }
 
   async _deliverWeb(body, onActivity) {
     this._bodyStream = body;
-    if (!body || this._destroyed) {
-      if (!this._destroyed) this._finish();
-      else this._cancelBody();
-      this._bodyStream = null;
-      return;
-    }
+    let finishDelivery;
+    this._bodyDeliveryDone = false;
+    this._bodyDelivery = new Promise(resolve => { finishDelivery = resolve; });
     let reader;
     try {
+      if (!body || this._destroyed) {
+        if (!this._destroyed) this._finish();
+        else this._cancelBody();
+        return;
+      }
       reader = body.getReader();
       this._reader = reader;
       // Hold one owned reader, but pull only when the consumer asks. A pause
@@ -277,9 +320,19 @@ class IncomingMessage extends Readable {
     } catch (error) {
       if (!this._destroyed) this.destroy(error);
     } finally {
+      let failure = null;
+      if (this._bodyCancellation) {
+        try { await this._bodyCancellation; }
+        catch (cause) { failure = cause instanceof Error ? cause : new Error(String(cause)); }
+      }
+      try { if (reader) reader.releaseLock(); }
+      catch (cause) { failure = failure || (cause instanceof Error ? cause : new Error(String(cause))); }
       this._reader = null;
       this._bodyStream = null;
-      try { if (reader) reader.releaseLock(); } catch (_) {}
+      this._bodyDeliveryDone = true;
+      finishDelivery(failure);
+      if (failure && !this._destroyed) this.destroy(failure);
+      else if (this._readableState.endEmitted || this._destroyed) this._close();
     }
   }
 }
@@ -361,6 +414,8 @@ class ClientRequest extends HttpEventEmitter {
     this._sent = false;
     this._finished = false;
     this._abortError = null;
+    this._terminalError = null;
+    this._errorEmitted = false;
     this._aborted = false;
     this._closed = false;
     this.destroyed = false;
@@ -494,24 +549,56 @@ class ClientRequest extends HttpEventEmitter {
     try { this.emit('abort'); } finally { this.destroy(); }
   }
 
+  _reportError(error) {
+    this._terminalError = this._terminalError || error;
+    if (!this._terminalError || this._errorEmitted) return;
+    this._errorEmitted = true;
+    this._abortError = this._terminalError;
+    this.emit('error', this._terminalError);
+  }
+
+  _finishDestroy(error = null) {
+    try { this._reportError(error); } finally { this._close(); }
+  }
+
+  _responseClosed(incoming, error) {
+    if (this._aborted) this._finishDestroy(error);
+    else if (error) this.destroy(error);
+    else if (incoming.complete) this._close();
+    else this.destroy();
+  }
+
   destroy(error) {
     if (this._aborted || this._closed) return this;
     error = this._bodyError || error;
     this._aborted = true;
+    this._terminalError = error || null;
     this._abortError = error || Object.assign(new Error('Request destroyed'), { code: 'ERR_STREAM_DESTROYED' });
     this.destroyed = true;
     this._clearTimeout();
     this._clearBody();
-    // User callbacks can throw while cancelling or reporting an error. The
-    // transport and both lifecycle notifications must still be finalized.
+    let pending = false;
+    // Abort transport promptly, but a known body retains ownership until its
+    // cancellation and reader cleanup acknowledge completion. Reporting the
+    // original error must not skip that cleanup or let a later error replace it.
     try { this._controller.abort(error); } finally {
       try {
-        if (this._response) this._response.destroy();
-        else if (this._responseBody) {
-          try { Promise.resolve(this._responseBody.cancel(error)).catch(() => {}); } catch (_) {}
+        if (this._response) {
+          pending = true;
+          this._response.destroy();
+        } else if (this._responseBody) {
+          pending = true;
+          let cancellation;
+          try { cancellation = this._responseBody.cancel(error); }
+          catch (cause) { cancellation = Promise.reject(cause); }
+          Promise.resolve(cancellation).then(
+            () => this._finishDestroy(),
+            cause => this._finishDestroy(cause instanceof Error ? cause : new Error(String(cause))),
+          ).catch(() => {});
         }
       } finally {
-        try { if (error) this.emit('error', error); } finally { this._close(); }
+        try { this._reportError(error); }
+        finally { if (!pending || this._response?.closed) this._close(); }
       }
     }
     return this;
@@ -616,11 +703,7 @@ class ClientRequest extends HttpEventEmitter {
           const incoming = new IncomingMessage(response.status, responseHeaders, '');
           incoming._bodyStream = this._responseBody;
           incoming._cancelRequest = (reason) => this.destroy(reason);
-          incoming._closeRequest = (error) => {
-            if (error) this.destroy(error);
-            else if (incoming.complete) this._close();
-            else this.destroy();
-          };
+          incoming._closeRequest = (error) => this._responseClosed(incoming, error);
           this._response = incoming;
           this._responseBody = null;
           this._armTimeout();
@@ -663,11 +746,7 @@ class ClientRequest extends HttpEventEmitter {
     const res = new IncomingMessage(statusCode, headers, body);
     this._response = res;
     res._cancelRequest = (reason) => this.destroy(reason);
-    res._closeRequest = (error) => {
-      if (error) this.destroy(error);
-      else if (res.complete) this._close();
-      else this.destroy();
-    };
+    res._closeRequest = (error) => this._responseClosed(res, error);
     try {
       if (!this.emit('response', res)) res.resume();
       // The readable retains buffered bytes until a consumer is attached.

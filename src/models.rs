@@ -10,7 +10,7 @@ use regex::Regex;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -1919,6 +1919,9 @@ pub fn resolve_model_key(
     auth: &crate::auth::AuthStorage,
     entry: &ModelEntry,
 ) -> crate::error::Result<Option<String>> {
+    if model_has_gitlab_header_auth(entry)? {
+        return Ok(None);
+    }
     let resolved = auth
         .resolve_api_key_status(&entry.model.provider, cli_api_key)
         .into_result(&entry.model.provider)?;
@@ -1935,6 +1938,9 @@ pub(crate) fn resolve_model_key_after_rate_limit(
     failed_provider: &str,
     failed_key: &str,
 ) -> crate::error::Result<Option<String>> {
+    if model_has_gitlab_header_auth(entry)? {
+        return Ok(None);
+    }
     if !crate::provider_metadata::provider_ids_match(&entry.model.provider, failed_provider) {
         return resolve_model_key(cli_api_key, auth, entry);
     }
@@ -1953,8 +1959,61 @@ pub(crate) fn model_uses_request_time_credentials(entry: &ModelEntry) -> bool {
     )
 }
 
+/// GitLab can use a complete Authorization header instead of a fallback key.
+/// Inspect the same borrowed layers used by the native adapter. Blank overrides
+/// retain the lower layer; conflicting aliases have no safe precedence.
+fn model_has_gitlab_header_auth(entry: &ModelEntry) -> crate::error::Result<bool> {
+    if canonical_provider_id(&entry.model.provider) != Some("gitlab") {
+        return Ok(false);
+    }
+    let compatibility = entry
+        .compat
+        .as_ref()
+        .and_then(|compat| compat.custom_headers.as_ref());
+    let mut effective: Option<&str> = None;
+    for headers in compatibility
+        .into_iter()
+        .chain(std::iter::once(&entry.headers))
+    {
+        let mut selected: Option<&str> = None;
+        for (name, value) in headers {
+            if !name.eq_ignore_ascii_case("authorization") || value.trim().is_empty() {
+                continue;
+            }
+            if selected.is_some_and(|previous| previous != value.as_str()) {
+                return Err(Error::config(
+                    "Conflicting values for case-insensitive request header \"authorization\"",
+                ));
+            }
+            selected = Some(value);
+        }
+        if selected.is_some() {
+            effective = selected;
+        }
+    }
+    let Some(value) = effective else {
+        return Ok(false);
+    };
+    // Bound the validator's owned copy; complete request admission also
+    // accounts for all other effective headers and generated defaults.
+    if "authorization".len().saturating_add(value.len()) > 64 * 1024 {
+        return Err(Error::config(
+            "GitLab Authorization header exceeds the byte limit",
+        ));
+    }
+    // Reuse the client's exact field-value validation without sending a request.
+    let client = crate::http::client::Client::new();
+    let _validated = client
+        .post("https://gitlab.invalid/")
+        .try_header("authorization", value)
+        .map_err(|_| Error::config("Invalid GitLab Authorization header"))?;
+    Ok(true)
+}
+
 pub fn model_requires_configured_credential(entry: &ModelEntry) -> bool {
-    if model_uses_request_time_credentials(entry) {
+    if model_uses_request_time_credentials(entry)
+        || matches!(model_has_gitlab_header_auth(entry), Ok(true))
+    {
         return false;
     }
 
@@ -1972,7 +2031,11 @@ pub(crate) fn model_has_resolved_key(entry: &ModelEntry) -> bool {
 }
 
 pub(crate) fn model_entry_is_ready(entry: &ModelEntry) -> bool {
-    !model_requires_configured_credential(entry) || model_has_resolved_key(entry)
+    match model_has_gitlab_header_auth(entry) {
+        Ok(true) => true,
+        Ok(false) => !model_requires_configured_credential(entry) || model_has_resolved_key(entry),
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn refresh_entries_stored_credentials(
@@ -1983,6 +2046,10 @@ pub(crate) fn refresh_entries_stored_credentials(
     let mut prev_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut next_cache: HashMap<String, Option<String>> = HashMap::new();
     for entry in entries {
+        if !matches!(model_has_gitlab_header_auth(entry), Ok(false)) {
+            entry.api_key = None;
+            continue;
+        }
         let provider = entry.model.provider.clone();
         let canonical = canonical_provider_key(&provider);
         let prev_resolved = prev_cache
@@ -2105,8 +2172,14 @@ impl ModelRegistry {
         // provider once so built-in, fetched, and hand-authored entries cannot
         // observe different credentials during one registry load.
         let credential_snapshot = RefCell::new(HashMap::<String, Option<String>>::new());
+        // Resolve GitLab credentials after final configured headers establish
+        // whether a fallback key will be used. Skipped lookups are not cached.
+        let gitlab_credentials_ready = Cell::new(false);
         let stable_resolve_api_key = |provider: &str| {
             let key = canonical_provider_key(provider);
+            if key == "gitlab" && !gitlab_credentials_ready.get() {
+                return None;
+            }
             let cached = credential_snapshot.borrow().get(&key).cloned();
             if let Some(value) = cached {
                 return value;
@@ -2182,13 +2255,29 @@ impl ModelRegistry {
                 // User-authored models.json is intentionally applied last so
                 // every manual provider/model override keeps final authority
                 // over the generated catalog.
+                gitlab_credentials_ready.set(true);
                 apply_custom_models_with_provider_headers(
                     &stable_resolve_api_key,
                     &mut models,
                     &config,
                     path.parent(),
                     manual_provider_headers.as_ref(),
+                    false,
                 );
+            }
+        }
+
+        gitlab_credentials_ready.set(true);
+        for entry in &mut models {
+            if canonical_provider_id(&entry.model.provider) == Some("gitlab") {
+                match model_has_gitlab_header_auth(entry) {
+                    Ok(false) if entry.api_key.is_none() => {
+                        entry.api_key =
+                            normalize_api_key_opt(stable_resolve_api_key(&entry.model.provider));
+                    }
+                    Ok(true) | Err(_) => entry.api_key = None,
+                    Ok(false) => {}
+                }
             }
         }
 
@@ -4050,7 +4139,7 @@ fn apply_fetched_models(
         })
         .collect::<HashMap<_, _>>();
 
-    apply_custom_models(auth, models, &config, base_dir);
+    apply_custom_models_with_provider_headers(auth, models, &config, base_dir, None, true);
 
     for entry in models
         .iter_mut()
@@ -4087,13 +4176,14 @@ fn apply_fetched_models(
     }
 }
 
+#[cfg(test)]
 fn apply_custom_models(
     auth: &impl ModelCredentialResolver,
     models: &mut Vec<ModelEntry>,
     config: &ModelsConfig,
     base_dir: Option<&Path>,
 ) {
-    apply_custom_models_with_provider_headers(auth, models, config, base_dir, None);
+    apply_custom_models_with_provider_headers(auth, models, config, base_dir, None, false);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4103,6 +4193,7 @@ fn apply_custom_models_with_provider_headers(
     config: &ModelsConfig,
     base_dir: Option<&Path>,
     provider_headers_snapshot: Option<&ProviderHeadersSnapshot>,
+    defer_gitlab_credentials: bool,
 ) {
     for (provider_id, provider_cfg) in &config.providers {
         let provider_id_str = provider_id.as_str();
@@ -4122,8 +4213,13 @@ fn apply_custom_models_with_provider_headers(
                 || candidate_canonical.eq_ignore_ascii_case(provider_id_str)
                 || candidate_canonical.eq_ignore_ascii_case(canonical_provider)
         };
-        let managed_key = normalize_api_key_opt(auth.resolve_api_key(canonical_provider, None));
-        let configured_key = if managed_key.is_none() {
+        // GitLab resolves its fallback after final model header overrides.
+        let managed_key = if canonical_provider == "gitlab" {
+            None
+        } else {
+            normalize_api_key_opt(auth.resolve_api_key(canonical_provider, None))
+        };
+        let configured_key = if canonical_provider != "gitlab" && managed_key.is_none() {
             provider_cfg
                 .api_key
                 .as_deref()
@@ -4202,6 +4298,9 @@ fn apply_custom_models_with_provider_headers(
                 &provider_matches,
                 base_dir,
             );
+            if !defer_gitlab_credentials {
+                apply_gitlab_header_credentials(auth, models, provider_id, provider_cfg, base_dir);
+            }
             continue;
         }
 
@@ -4340,6 +4439,45 @@ fn apply_custom_models_with_provider_headers(
             &provider_matches,
             base_dir,
         );
+        if !defer_gitlab_credentials {
+            apply_gitlab_header_credentials(auth, models, provider_id, provider_cfg, base_dir);
+        }
+    }
+}
+
+/// Hydrate only final GitLab entries that will send an API token. A mixed
+/// catalog resolves one shared fallback for the models that need it.
+fn apply_gitlab_header_credentials(
+    auth: &impl ModelCredentialResolver,
+    models: &mut [ModelEntry],
+    provider: &str,
+    config: &ProviderConfig,
+    base_dir: Option<&Path>,
+) {
+    if canonical_provider_id(provider) != Some("gitlab") {
+        return;
+    }
+    let mut provider_key: Option<Option<String>> = None;
+    for entry in models
+        .iter_mut()
+        .filter(|entry| canonical_provider_id(&entry.model.provider) == Some("gitlab"))
+    {
+        match model_has_gitlab_header_auth(entry) {
+            Ok(false) => {
+                let key = provider_key.get_or_insert_with(|| {
+                    normalize_api_key_opt(auth.resolve_api_key("gitlab", None)).or_else(|| {
+                        config
+                            .api_key
+                            .as_deref()
+                            .and_then(|value| resolve_value_with_base(value, base_dir))
+                    })
+                });
+                if key.is_some() {
+                    entry.api_key.clone_from(key);
+                }
+            }
+            Ok(true) | Err(_) => entry.api_key = None,
+        }
     }
 }
 
@@ -11095,6 +11233,374 @@ mod tests {
         assert_eq!(defaults.api, "bedrock-converse-stream");
         assert_eq!(defaults.base_url, "");
         assert!(!defaults.auth_header);
+    }
+
+    #[test]
+    fn gitlab_header_auth_readiness_uses_only_effective_unambiguous_headers() {
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        for (compatibility, request, expected) in [
+            (
+                headers(&[("Authorization", "Bearer catalog")]),
+                headers(&[]),
+                Some(true),
+            ),
+            (
+                headers(&[]),
+                headers(&[("AUTHORIZATION", "Bearer request")]),
+                Some(true),
+            ),
+            (
+                headers(&[("Authorization", "Bearer catalog")]),
+                headers(&[("authorization", " \t ")]),
+                Some(true),
+            ),
+            (
+                headers(&[("Authorization", "Bearer catalog")]),
+                headers(&[("authorization", "Bearer request")]),
+                Some(true),
+            ),
+            (
+                headers(&[]),
+                headers(&[
+                    ("Authorization", "Bearer same"),
+                    ("authorization", "Bearer same"),
+                ]),
+                Some(true),
+            ),
+            (
+                headers(&[
+                    ("Authorization", "Bearer one"),
+                    ("authorization", "Bearer two"),
+                ]),
+                headers(&[("Authorization", "Bearer request")]),
+                None,
+            ),
+            (
+                headers(&[]),
+                headers(&[
+                    ("Authorization", "Bearer one"),
+                    ("authorization", "Bearer two"),
+                ]),
+                None,
+            ),
+            (
+                headers(&[("Authorization", " ")]),
+                headers(&[("authorization", "\t")]),
+                Some(false),
+            ),
+            (
+                headers(&[]),
+                headers(&[("X-Gateway-Key", "opaque")]),
+                Some(false),
+            ),
+        ] {
+            let mut entry = make_model_entry("gitlab-header-fixture", false);
+            entry.model.provider = "gitlab-duo".to_string();
+            entry.model.api = "gitlab-chat".to_string();
+            // Only entry.headers reaches StreamOptions. Stale model metadata
+            // must not admit a credential the request will never carry.
+            entry.model.headers = headers(&[("Authorization", "Bearer stale-model-metadata")]);
+            entry.api_key = None;
+            entry.auth_header = true;
+            entry.headers = request;
+            entry.compat = Some(CompatConfig {
+                custom_headers: Some(compatibility),
+                ..CompatConfig::default()
+            });
+            let result = model_has_gitlab_header_auth(&entry);
+            if let Some(expected) = expected {
+                assert_eq!(result.expect("unambiguous headers"), expected);
+                assert_eq!(model_entry_is_ready(&entry), expected);
+                assert_eq!(model_requires_configured_credential(&entry), !expected);
+                entry.api_key = Some("fallback-key".to_string());
+                assert!(model_entry_is_ready(&entry));
+            } else {
+                assert!(
+                    result
+                        .expect_err("conflicting aliases")
+                        .to_string()
+                        .contains("Conflicting")
+                );
+                entry.api_key = Some("fallback-key".to_string());
+                assert!(!model_entry_is_ready(&entry));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_header_auth_skips_runtime_and_rate_limit_key_commands() {
+        let directory = tempdir().expect("temporary auth fixture");
+        let marker = directory.path().join("unused-key-command");
+        let quoted_marker = marker.to_string_lossy().replace('\'', "'\\''");
+        let mut auth = AuthStorage::load(directory.path().join("auth.json")).expect("load auth");
+        auth.set(
+            "gitlab",
+            AuthCredential::ApiKey {
+                key: format!("$CMD:touch '{quoted_marker}'; printf fallback-key"),
+            },
+        );
+        let mut entry = make_model_entry("gitlab-header-fixture", false);
+        entry.model.provider = "gitlab".to_string();
+        entry.model.api = "gitlab-chat".to_string();
+        entry.api_key = Some("unused-inline-key".to_string());
+        entry.headers = HashMap::from([("authorization".to_string(), " ".to_string())]);
+        entry.compat = Some(CompatConfig {
+            custom_headers: Some(HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer gateway".to_string(),
+            )])),
+            ..CompatConfig::default()
+        });
+        assert!(
+            resolve_model_key(Some("unused-cli-key"), &auth, &entry)
+                .expect("header credential")
+                .is_none()
+        );
+        assert!(
+            resolve_model_key_after_rate_limit(None, &auth, &entry, "gitlab", "failed-key")
+                .expect("header retry")
+                .is_none()
+        );
+        refresh_entries_stored_credentials(std::slice::from_mut(&mut entry), None, &auth);
+        assert!(entry.api_key.is_none());
+        assert!(
+            !marker.exists(),
+            "header auth must not execute unused stored key commands"
+        );
+
+        entry.headers = HashMap::from([
+            ("Authorization".to_string(), "Bearer one".to_string()),
+            ("authorization".to_string(), "Bearer two".to_string()),
+        ]);
+        assert!(resolve_model_key(None, &auth, &entry).is_err());
+        assert!(
+            resolve_model_key_after_rate_limit(None, &auth, &entry, "gitlab", "failed-key")
+                .is_err()
+        );
+        assert!(
+            !marker.exists(),
+            "ambiguous credentials must fail before key lookup"
+        );
+
+        for value in [
+            "Bearer private\r\nX-Injected: value".to_string(),
+            "Bearer private\nvalue".to_string(),
+            "Bearer private\0value".to_string(),
+            "x".repeat(64 * 1024),
+        ] {
+            entry.headers = HashMap::from([("Authorization".to_string(), value)]);
+            entry.api_key = Some("unused-inline-key".to_string());
+            assert!(!model_entry_is_ready(&entry));
+            let error = resolve_model_key(None, &auth, &entry).expect_err("invalid authorization");
+            assert!(!error.to_string().contains("private"));
+            assert!(
+                resolve_model_key_after_rate_limit(None, &auth, &entry, "gitlab", "failed-key")
+                    .is_err()
+            );
+            assert!(
+                !marker.exists(),
+                "invalid authorization cannot execute a fallback"
+            );
+        }
+
+        // A provider with another native route retains its existing key rules,
+        // even if its model metadata names GitLab's API.
+        entry.model.provider = "openai".to_string();
+        assert!(model_requires_configured_credential(&entry));
+        assert_eq!(
+            resolve_model_key(Some("explicit-control"), &auth, &entry)
+                .expect("unrelated provider key")
+                .as_deref(),
+            Some("explicit-control")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_header_only_registry_never_evaluates_unused_fallbacks() {
+        for variant in [
+            "provider",
+            "compatibility",
+            "model",
+            "override",
+            "conflict",
+            "invalid",
+        ] {
+            let directory = tempdir().expect("temporary catalog fixture");
+            let marker = directory.path().join("unused-configured-key");
+            let quoted_marker = marker.to_string_lossy().replace('\'', "'\\''");
+            let mut config = serde_json::json!({
+                "api": "gitlab-chat",
+                "baseUrl": "https://gitlab.example.test",
+                "apiKey": format!("!touch '{quoted_marker}'; printf fallback-key"),
+                "models": [{"id": "duo-header-fixture"}]
+            });
+            let authorization = serde_json::json!({"Authorization": "Bearer gateway"});
+            match variant {
+                "provider" => config["headers"] = authorization,
+                "compatibility" => {
+                    config["compat"] = serde_json::json!({"customHeaders": authorization})
+                }
+                "model" => config["models"][0]["headers"] = authorization,
+                "override" => {
+                    config["modelOverrides"] =
+                        serde_json::json!({"duo-header-fixture": {"headers": authorization}})
+                }
+                "conflict" => {
+                    config["headers"] = serde_json::json!({"Authorization": "Bearer one", "authorization": "Bearer two"})
+                }
+                "invalid" => {
+                    config["headers"] =
+                        serde_json::json!({"Authorization": "Bearer private\r\nX-Injected: secret"})
+                }
+                _ => unreachable!("known fixture variant"),
+            }
+            let provider = if variant == "model" {
+                "gitlab-duo"
+            } else {
+                "gitlab"
+            };
+            let mut providers = serde_json::Map::new();
+            providers.insert(provider.to_string(), config);
+            let path = directory.path().join("models.json");
+            fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({"providers": providers}))
+                    .expect("serialize config"),
+            )
+            .expect("write config");
+            let calls = Cell::new(0usize);
+            let registry = ModelRegistry::load_with_credential_resolver(Some(path), |provider| {
+                if canonical_provider_id(provider) == Some("gitlab") {
+                    calls.set(calls.get() + 1);
+                }
+                None
+            });
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            let entry = registry
+                .find(provider, "duo-header-fixture")
+                .expect("configured GitLab model");
+            assert!(entry.api_key.is_none());
+            assert_eq!(
+                model_entry_is_ready(&entry),
+                !matches!(variant, "conflict" | "invalid")
+            );
+            assert_eq!(
+                calls.get(),
+                0,
+                "{variant}: unused managed source must not run during catalog load"
+            );
+            assert!(
+                !marker.exists(),
+                "{variant}: unused models.json key command must not run"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_mixed_registry_resolves_only_needed_fallback_once() {
+        for managed in [None, Some("managed-gitlab-key")] {
+            let directory = tempdir().expect("temporary mixed catalog");
+            let marker = directory.path().join("configured-key-evaluations");
+            let quoted_marker = marker.to_string_lossy().replace('\'', "'\\''");
+            let path = directory.path().join("models.json");
+            fs::write(&path, serde_json::to_vec(&serde_json::json!({
+                "providers": {
+                    "gitlab": {
+                        "baseUrl": "https://gitlab.example.test",
+                        "apiKey": format!("!printf x >> '{quoted_marker}'; printf configured-key"),
+                        "models": [
+                            {"id": "duo-header-fixture", "headers": {"Authorization": "Bearer gateway"}},
+                            {"id": "duo-token-fixture"}
+                        ]
+                    },
+                    "openai": {
+                        "headers": {"Authorization": "Bearer unchanged-control"},
+                        "models": [{"id": "unrelated-control"}]
+                    }
+                }
+            })).expect("serialize mixed config")).expect("write mixed config");
+            let gitlab_calls = Cell::new(0usize);
+            let openai_calls = Cell::new(0usize);
+            let registry = ModelRegistry::load_with_credential_resolver(Some(path), |provider| {
+                match canonical_provider_id(provider) {
+                    Some("gitlab") => {
+                        gitlab_calls.set(gitlab_calls.get() + 1);
+                        managed.map(str::to_string)
+                    }
+                    Some("openai") => {
+                        openai_calls.set(openai_calls.get() + 1);
+                        Some("openai-managed-key".to_string())
+                    }
+                    _ => None,
+                }
+            });
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            let header = registry
+                .find("gitlab", "duo-header-fixture")
+                .expect("header model");
+            let token = registry
+                .find("gitlab", "duo-token-fixture")
+                .expect("token model");
+            assert!(header.api_key.is_none() && model_entry_is_ready(&header));
+            assert_eq!(
+                token.api_key.as_deref(),
+                Some(managed.unwrap_or("configured-key"))
+            );
+            assert!(model_entry_is_ready(&token));
+            assert_eq!(gitlab_calls.get(), 1);
+            if managed.is_some() {
+                assert!(
+                    !marker.exists(),
+                    "managed credentials keep precedence over configured commands"
+                );
+            } else {
+                assert_eq!(
+                    fs::read_to_string(&marker).expect("configured command ran"),
+                    "x"
+                );
+            }
+            let control = registry
+                .find("openai", "unrelated-control")
+                .expect("unrelated provider");
+            assert_eq!(control.api_key.as_deref(), Some("openai-managed-key"));
+            assert!(model_requires_configured_credential(&control));
+            assert_eq!(openai_calls.get(), 1);
+        }
+
+        let calls = Cell::new(0usize);
+        let registry = ModelRegistry::load_with_credential_resolver(None, |provider| {
+            if canonical_provider_id(provider) == Some("gitlab") {
+                calls.set(calls.get() + 1);
+                Some("default-gitlab-key".to_string())
+            } else {
+                None
+            }
+        });
+        let defaults = registry
+            .models()
+            .iter()
+            .filter(|entry| canonical_provider_id(&entry.model.provider) == Some("gitlab"))
+            .collect::<Vec<_>>();
+        assert!(
+            !defaults.is_empty(),
+            "native GitLab defaults remain available"
+        );
+        for entry in defaults {
+            assert_eq!(entry.api_key.as_deref(), Some("default-gitlab-key"));
+        }
+        assert_eq!(
+            calls.get(),
+            1,
+            "untouched built-ins hydrate one canonical snapshot"
+        );
     }
 
     #[test]

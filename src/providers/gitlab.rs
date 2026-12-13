@@ -45,6 +45,8 @@ const MAX_GITLAB_ERROR_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const MAX_GITLAB_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GITLAB_REQUEST_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GITLAB_CONTEXT_ITEMS: usize = 4096;
+const MAX_GITLAB_HEADER_BYTES: usize = 64 * 1024;
+const MAX_GITLAB_HEADER_COUNT: usize = 100;
 
 // ── Request types ────────────────────────────────────────────────
 
@@ -207,23 +209,26 @@ struct ParsedGitLabPayload {
     reported_tool_calls: Vec<crate::model::ToolCall>,
 }
 
+fn gitlab_json_response_error(error: serde_json::Error) -> Error {
+    Error::provider(
+        "gitlab",
+        format!(
+            "Invalid GitLab Chat JSON success response at line {}, column {}",
+            error.line(),
+            error.column()
+        ),
+    )
+}
+
 fn parse_gitlab_payload(
     text: &str,
     allowed_tools: &std::collections::HashSet<String>,
 ) -> Result<ParsedGitLabPayload> {
     // Check the original bytes before Value can discard a repeated field.
-    serde_json::from_str::<super::openai::UniqueToolArgumentKeys>(text).map_err(|err| {
-        Error::provider(
-            "gitlab",
-            format!("Invalid GitLab Chat JSON success response: {err}"),
-        )
-    })?;
-    let value = serde_json::from_str::<serde_json::Value>(text).map_err(|err| {
-        Error::provider(
-            "gitlab",
-            format!("Invalid GitLab Chat JSON success response: {err}"),
-        )
-    })?;
+    serde_json::from_str::<super::openai::UniqueToolArgumentKeys>(text)
+        .map_err(gitlab_json_response_error)?;
+    let value =
+        serde_json::from_str::<serde_json::Value>(text).map_err(gitlab_json_response_error)?;
     match value {
         serde_json::Value::String(response) => {
             if response.trim().is_empty() {
@@ -238,11 +243,10 @@ fn parse_gitlab_payload(
             })
         }
         value @ serde_json::Value::Object(_) => {
-            let parsed: GitLabChatResponse = serde_json::from_value(value).map_err(|err| {
-                Error::provider(
-                    "gitlab",
-                    format!("Unsupported GitLab Chat response object: {err}"),
-                )
+            let parsed: GitLabChatResponse = serde_json::from_value(value).map_err(|_| {
+                // Type errors can quote arbitrary response strings, including
+                // echoed credentials. Keep payload values out of diagnostics.
+                Error::provider("gitlab", "Unsupported GitLab Chat response object")
             })?;
             let response_text = if parsed.response.trim().is_empty() {
                 parsed.content
@@ -472,7 +476,8 @@ fn redacted_gitlab_error_body(
         push_error_secret(
             &mut secrets,
             value,
-            name.eq_ignore_ascii_case("authorization"),
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization"),
         );
     }
     let secret_refs = secrets.iter().map(String::as_str).collect::<Vec<_>>();
@@ -633,8 +638,7 @@ pub struct GitLabProvider {
     base_url: String,
     /// Provider name for event attribution.
     provider_name: String,
-    /// Compatibility overrides (unused for GitLab but kept for interface consistency).
-    #[allow(dead_code)]
+    /// Catalog headers used by self-hosted GitLab and authenticated gateways.
     compat: Option<CompatConfig>,
 }
 
@@ -668,7 +672,7 @@ impl GitLabProvider {
         self
     }
 
-    /// Attach compatibility overrides.
+    /// Attach catalog request headers.
     #[must_use]
     pub fn with_compat(mut self, compat: Option<CompatConfig>) -> Self {
         self.compat = compat;
@@ -680,6 +684,54 @@ impl GitLabProvider {
     pub fn with_client(mut self, client: Client) -> Self {
         self.client = client;
         self
+    }
+
+    fn request_headers(
+        &self,
+        options: &StreamOptions,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let compatibility = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.custom_headers.as_ref());
+        let mut bytes = 0usize;
+        for layer in compatibility
+            .into_iter()
+            .chain(std::iter::once(&options.headers))
+        {
+            if layer.len() > MAX_GITLAB_HEADER_COUNT {
+                return Err(Error::config(
+                    "GitLab custom headers exceed the header count limit",
+                ));
+            }
+            for (name, value) in layer {
+                bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+                if bytes > MAX_GITLAB_HEADER_BYTES {
+                    return Err(Error::config(
+                        "GitLab custom headers exceed the 64 KiB byte limit",
+                    ));
+                }
+            }
+        }
+        let headers =
+            super::resolve_request_headers(compatibility, &options.headers, &["authorization"])?;
+        for (name, value) in &headers {
+            // The adapter owns the JSON body and the configured endpoint.
+            // Caller headers may not redefine their routing or wire framing.
+            let valid = match name.as_str() {
+                "content-type" => value.split(';').next().is_some_and(|media_type| {
+                    media_type.trim().eq_ignore_ascii_case("application/json")
+                }),
+                "content-length" | "transfer-encoding" | "content-encoding" | "host" => false,
+                _ => true,
+            };
+            if !valid {
+                return Err(Error::config(format!(
+                    "GitLab request header {name:?} conflicts with the configured endpoint or JSON framing"
+                )));
+            }
+        }
+        Ok(headers)
     }
 
     /// Build the chat completions URL.
@@ -883,17 +935,64 @@ impl GitLabProvider {
         context: &Context<'_>,
         options: &StreamOptions,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+        let url = self.chat_url();
+        let mut headers = self.request_headers(options)?;
+        headers
+            .entry("content-type".to_string())
+            .or_insert_with(|| "application/json".to_string());
+        headers
+            .entry("accept".to_string())
+            .or_insert_with(|| "application/json".to_string());
+        let header_bytes = headers.iter().fold(0usize, |bytes, (name, value)| {
+            bytes.saturating_add(name.len()).saturating_add(value.len())
+        });
+        if headers.len() > MAX_GITLAB_HEADER_COUNT || header_bytes > MAX_GITLAB_HEADER_BYTES {
+            return Err(Error::config(
+                "GitLab effective headers exceed the count or 64 KiB byte limit",
+            ));
+        }
+        // A configured Authorization header is a complete credential. Do not
+        // require, resolve or validate an unused fallback token.
+        let api_key = if headers.contains_key("authorization") {
+            None
+        } else {
+            Some(
+                options
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        Error::auth(
+                            "GitLab API token or Authorization header is required. Set GITLAB_TOKEN or GITLAB_API_KEY environment variable.",
+                        )
+                    })?,
+            )
+        };
+        if let Some(api_key) = api_key {
+            let fallback_header_bytes = "authorization"
+                .len()
+                .saturating_add("Bearer ".len())
+                .saturating_add(api_key.len());
+            if headers.len() >= MAX_GITLAB_HEADER_COUNT
+                || header_bytes.saturating_add(fallback_header_bytes) > MAX_GITLAB_HEADER_BYTES
+            {
+                return Err(Error::config(
+                    "GitLab credential exceeds the effective header count or byte limit",
+                ));
+            }
+            headers.insert("authorization".to_string(), format!("Bearer {api_key}"));
+        }
+        // Validate every effective header before cloning the conversation or
+        // invoking a request hook. Invalid gateway configuration has no I/O.
+        let mut request = self.client.post(&url);
+        for (key, value) in &headers {
+            request = request.try_header(key, value)?;
+        }
+
         let request_body = Self::build_request(context)?;
         let original_body_bytes = serialize_request_bounded(&request_body)?;
         let original_body_len = original_body_bytes.len();
-        let url = self.chat_url();
-
-        let api_key = options.api_key.as_deref().ok_or_else(|| {
-            Error::auth(
-                "GitLab API token is required. Set GITLAB_TOKEN or GITLAB_API_KEY environment variable.",
-            )
-        })?;
-
         let rewritten_body = super::offer_before_provider_request(
             options,
             self.name(),
@@ -909,18 +1008,6 @@ impl GitLabProvider {
         } else {
             original_body_bytes
         };
-
-        let mut request = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .try_header("Authorization", format!("Bearer {api_key}"))?;
-
-        // Add any custom headers from options.
-        for (key, value) in &options.headers {
-            request = request.try_header(key, value)?;
-        }
 
         let response = Box::pin(request.body(body_bytes).send())
             .await
@@ -939,7 +1026,7 @@ impl GitLabProvider {
         })?;
 
         if !(200..300).contains(&status) {
-            let body = redacted_gitlab_error_body(&text, api_key, &options.headers);
+            let body = redacted_gitlab_error_body(&text, api_key.unwrap_or_default(), &headers);
             return Err(Error::provider(
                 "gitlab",
                 format!("GitLab API error (HTTP {status}): {body}"),
@@ -1118,8 +1205,12 @@ mod tests {
 
     // Ownership is part of the call contract here: consuming the listener
     // closes it after the single accepted connection.
-    #[allow(clippy::needless_pass_by_value)]
     fn accept_test_request(listener: TcpListener) -> std::net::TcpStream {
+        capture_test_request(listener).0
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn capture_test_request(listener: TcpListener) -> (std::net::TcpStream, Vec<u8>) {
         listener
             .set_nonblocking(true)
             .expect("set nonblocking listener");
@@ -1170,7 +1261,7 @@ mod tests {
             assert!(read > 0, "request body ended early");
             request.extend_from_slice(&chunk[..read]);
         }
-        socket
+        (socket, request)
     }
 
     fn stream_tool_response(
@@ -1228,6 +1319,33 @@ mod tests {
         }
     }
 
+    fn gitlab_fixture_entry(base_url: String) -> crate::models::ModelEntry {
+        crate::models::ModelEntry {
+            model: crate::provider::Model {
+                id: "gitlab-duo-chat".to_string(),
+                name: "GitLab native fixture".to_string(),
+                api: "gitlab-chat".to_string(),
+                provider: "gitlab".to_string(),
+                base_url,
+                reasoning: false,
+                input: vec![crate::provider::InputType::Text],
+                cost: crate::provider::ModelCost {
+                    input: 1_000_000.0,
+                    output: 1_000_000.0,
+                    ..crate::provider::ModelCost::default()
+                },
+                context_window: 32_768,
+                max_tokens: 4096,
+                headers: std::collections::HashMap::new(),
+            },
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            auth_header: true,
+            compat: None,
+            oauth_config: None,
+        }
+    }
+
     fn metered_gitlab_fixture(
         body: String,
     ) -> (
@@ -1247,30 +1365,7 @@ mod tests {
             )
             .expect("write GitLab billing response");
         });
-        let entry = crate::models::ModelEntry {
-            model: crate::provider::Model {
-                id: "gitlab-duo-chat".to_string(),
-                name: "GitLab billing fixture".to_string(),
-                api: "gitlab-chat".to_string(),
-                provider: "gitlab".to_string(),
-                base_url: format!("http://{address}"),
-                reasoning: false,
-                input: vec![crate::provider::InputType::Text],
-                cost: crate::provider::ModelCost {
-                    input: 1_000_000.0,
-                    output: 1_000_000.0,
-                    ..crate::provider::ModelCost::default()
-                },
-                context_window: 32_768,
-                max_tokens: 4096,
-                headers: std::collections::HashMap::new(),
-            },
-            api_key: None,
-            headers: std::collections::HashMap::new(),
-            auth_header: true,
-            compat: None,
-            oauth_config: None,
-        };
+        let entry = gitlab_fixture_entry(format!("http://{address}"));
         let provider = crate::providers::create_provider(&entry, None).expect("catalog provider");
         let budget = crate::cost::CostBudget::new(None, Some(11.0), 0.0).expect("cost budget");
         (
@@ -1877,6 +1972,382 @@ mod tests {
     }
 
     #[test]
+    fn test_gitlab_catalog_gateway_headers_and_authorization_reach_the_wire() {
+        use futures::TryStreamExt as _;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        for (catalog_auth, request_auth, api_key, expected_auth) in [
+            (
+                Some("Bearer catalog-secret"),
+                None,
+                None,
+                "Bearer catalog-secret",
+            ),
+            (
+                Some("Bearer catalog-secret"),
+                Some("Bearer request-secret"),
+                Some("unused\r\ninvalid-token"),
+                "Bearer request-secret",
+            ),
+            (
+                Some("Bearer catalog-secret"),
+                Some(" \t "),
+                None,
+                "Bearer catalog-secret",
+            ),
+            (
+                None,
+                Some("Bearer request-secret"),
+                None,
+                "Bearer request-secret",
+            ),
+            (
+                None,
+                Some(" "),
+                Some(" fallback-token "),
+                "Bearer fallback-token",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind GitLab header fixture");
+            let address = listener.local_addr().expect("header fixture address");
+            let server = std::thread::spawn(move || {
+                let (mut socket, request) = capture_test_request(listener);
+                let body = r#""answer""#;
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .expect("write GitLab header response");
+                request
+            });
+            let mut catalog = std::collections::HashMap::from([
+                ("X-Catalog-Only".to_string(), "catalog-value".to_string()),
+                ("X-Route".to_string(), "catalog-route".to_string()),
+                (
+                    "Content-Type".to_string(),
+                    "application/json; charset=utf-8".to_string(),
+                ),
+            ]);
+            if let Some(value) = catalog_auth {
+                catalog.insert("Authorization".to_string(), value.to_string());
+            }
+            let mut entry = gitlab_fixture_entry(format!("http://{address}"));
+            entry.compat = Some(CompatConfig {
+                custom_headers: Some(catalog),
+                ..CompatConfig::default()
+            });
+            let provider =
+                crate::providers::create_provider(&entry, None).expect("catalog provider");
+            let mut options = StreamOptions {
+                api_key: api_key.map(str::to_string),
+                headers: std::collections::HashMap::from([(
+                    "x-route".to_string(),
+                    "request-route".to_string(),
+                )]),
+                ..StreamOptions::default()
+            };
+            if let Some(value) = request_auth {
+                options
+                    .headers
+                    .insert("AUTHORIZATION".to_string(), value.to_string());
+            }
+            let result = runtime.block_on(async {
+                provider
+                    .stream(&context, &options)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await
+            });
+            let request = server.join().expect("header fixture completed");
+            result.expect("configured gateway authorization must work without a fallback key");
+            let header_end = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("request headers");
+            let header_text = std::str::from_utf8(&request[..header_end]).expect("UTF-8 headers");
+            assert!(header_text.starts_with("POST /api/v4/chat/completions HTTP/1.1\r\n"));
+            let headers = header_text
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.trim()))
+                .collect::<Vec<_>>();
+            let authorization = headers
+                .iter()
+                .filter(|(name, _)| name == "authorization")
+                .map(|(_, value)| *value)
+                .collect::<Vec<_>>();
+            assert_eq!(authorization, [expected_auth]);
+            assert!(
+                headers
+                    .iter()
+                    .any(|(name, value)| { name == "x-catalog-only" && *value == "catalog-value" })
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|(name, value)| { name == "x-route" && *value == "request-route" })
+            );
+            assert!(!header_text.contains("unused"));
+        }
+    }
+
+    #[test]
+    fn test_gitlab_invalid_headers_are_refused_before_hooks_and_network_io() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let token = Some("glpat-fixture".to_string());
+        let mut cases = vec![
+            (
+                headers(&[
+                    ("Authorization", "Bearer private-one"),
+                    ("authorization", "Bearer private-two"),
+                ]),
+                headers(&[]),
+                token.clone(),
+                "Conflicting",
+            ),
+            (
+                headers(&[]),
+                headers(&[("X-Route", "private-one"), ("x-route", "private-two")]),
+                token.clone(),
+                "Conflicting",
+            ),
+            (
+                headers(&[("Bad\r\nName", "private-value")]),
+                headers(&[]),
+                token.clone(),
+                "header",
+            ),
+            (
+                headers(&[]),
+                headers(&[("X-Route", "private\r\ninjected")]),
+                token.clone(),
+                "header",
+            ),
+            (
+                headers(&[("Host", "private-host")]),
+                headers(&[]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Content-Length", "0")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Transfer-Encoding", "chunked")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Content-Encoding", "gzip")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Content-Type", "text/plain")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[("Authorization", " ")]),
+                headers(&[]),
+                None,
+                "required",
+            ),
+            (
+                headers(&[("X-Padding", &"x".repeat(MAX_GITLAB_HEADER_BYTES / 2))]),
+                headers(&[]),
+                Some("t".repeat(MAX_GITLAB_HEADER_BYTES / 2)),
+                "limit",
+            ),
+            (
+                headers(&[("X-Padding", &"x".repeat(MAX_GITLAB_HEADER_BYTES))]),
+                headers(&[]),
+                token.clone(),
+                "limit",
+            ),
+        ];
+        cases.push((
+            (0..MAX_GITLAB_HEADER_COUNT + 1)
+                .map(|index| (format!("X-Header-{index}"), "value".to_string()))
+                .collect(),
+            headers(&[]),
+            token.clone(),
+            "limit",
+        ));
+        // Each input layer fits independently; their distinct effective keys
+        // plus defaults and generated authorization must still fit together.
+        cases.push((
+            (0..50)
+                .map(|index| (format!("X-Catalog-{index}"), "value".to_string()))
+                .collect(),
+            (0..50)
+                .map(|index| (format!("X-Request-{index}"), "value".to_string()))
+                .collect(),
+            token,
+            "limit",
+        ));
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for (catalog, request, api_key, expected) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind admission probe");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking admission probe");
+            let address = listener.local_addr().expect("admission probe address");
+            let provider = GitLabProvider::new("gitlab-duo-chat")
+                .with_base_url(format!("http://{address}"))
+                .with_compat(Some(CompatConfig {
+                    custom_headers: Some(catalog),
+                    ..CompatConfig::default()
+                }));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hook_calls = Arc::clone(&calls);
+            let options = StreamOptions {
+                api_key,
+                headers: request,
+                before_provider_request: Some(crate::provider::BeforeProviderRequestHook::new(
+                    move |_| {
+                        hook_calls.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { None })
+                    },
+                )),
+                ..StreamOptions::default()
+            };
+            let error = runtime
+                .block_on(provider.stream_with_timeout(
+                    &context,
+                    &options,
+                    Some(Duration::from_millis(250)),
+                ))
+                .map(|_| ())
+                .expect_err("invalid headers must fail admission")
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("private"), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                listener.accept(),
+                Err(error) if error.kind() == ErrorKind::WouldBlock
+            ));
+        }
+    }
+
+    #[test]
+    fn test_gitlab_gateway_errors_redact_effective_authentication_headers() {
+        for (status, body, expected) in [
+            (
+                "401 Unauthorized",
+                "request-secret gateway-secret proxy-secret \u{1b}[31m\u{202e}",
+                "HTTP 401",
+            ),
+            (
+                "200 OK",
+                r#"{"tool_calls":"request-secret gateway-secret proxy-secret \u001b[31m\u202e"}"#,
+                "Unsupported GitLab Chat response object",
+            ),
+        ] {
+            let listener =
+                TcpListener::bind("127.0.0.1:0").expect("bind GitLab diagnostic fixture");
+            let address = listener.local_addr().expect("diagnostic fixture address");
+            let server = std::thread::spawn(move || {
+                let mut socket = accept_test_request(listener);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .expect("write GitLab error response");
+            });
+            let mut entry = gitlab_fixture_entry(format!("http://{address}"));
+            entry.compat = Some(CompatConfig {
+                custom_headers: Some(std::collections::HashMap::from([
+                    (
+                        "Authorization".to_string(),
+                        "Bearer catalog-secret".to_string(),
+                    ),
+                    ("X-Gateway-Key".to_string(), "gateway-secret".to_string()),
+                    (
+                        "Proxy-Authorization".to_string(),
+                        "Bearer proxy-secret".to_string(),
+                    ),
+                ])),
+                ..CompatConfig::default()
+            });
+            let provider =
+                crate::providers::create_provider(&entry, None).expect("catalog provider");
+            let context = Context::owned(
+                None,
+                vec![Message::User(UserMessage {
+                    content: UserContent::Text("hello".to_string()),
+                    timestamp: 1,
+                })],
+                Vec::new(),
+            );
+            let options = StreamOptions {
+                api_key: Some("ignored\r\ninvalid-token".to_string()),
+                headers: std::collections::HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer request-secret".to_string(),
+                )]),
+                ..StreamOptions::default()
+            };
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("runtime");
+            let error = runtime
+                .block_on(provider.stream(&context, &options))
+                .map(|_| ())
+                .expect_err("gateway rejection must remain an error")
+                .to_string();
+            server.join().expect("diagnostic fixture completed");
+            assert!(error.contains(expected), "{error}");
+            if status.starts_with("401") {
+                assert!(error.contains("[REDACTED]"), "{error}");
+            }
+            for secret in ["request-secret", "gateway-secret", "proxy-secret"] {
+                assert!(!error.contains(secret), "{error}");
+            }
+            assert!(!error.contains('\u{1b}') && !error.contains('\u{202e}'));
+        }
+    }
+
+    #[test]
     fn test_gitlab_api_key_cannot_inject_headers() {
         let provider = GitLabProvider::new("model").with_base_url("http://127.0.0.1:1");
         let context = Context::owned(
@@ -2129,10 +2600,15 @@ mod tests {
             server.join().expect("billing fixture completed");
             assert!(error.is_session_persistence(), "{error}");
             assert!(!error.to_string().contains("private-billing-value"));
-            assert!(budget.admit().is_err(), "ambiguous billing must block further spend");
-            assert!(runtime
-                .block_on(provider.stream(&context, &options))
-                .is_err());
+            assert!(
+                budget.admit().is_err(),
+                "ambiguous billing must block further spend"
+            );
+            assert!(
+                runtime
+                    .block_on(provider.stream(&context, &options))
+                    .is_err()
+            );
         }
     }
 

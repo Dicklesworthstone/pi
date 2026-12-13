@@ -14,8 +14,8 @@
 use crate::error::{Error, Result};
 use crate::http::client::{Client, effective_default_request_timeout};
 use crate::model::{
-    AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, TextContent, Usage,
-    UserContent,
+    AssistantMessage, BillingUsage, ContentBlock, Message, StopReason, StreamEvent, TextContent,
+    Usage, UserContent,
 };
 use crate::models::CompatConfig;
 use crate::provider::{Context, Provider, StreamOptions};
@@ -72,14 +72,108 @@ struct GitLabContextItem {
     content: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct GitLabReportedUsage {
-    #[serde(default, alias = "prompt_tokens")]
+    #[serde(alias = "prompt_tokens")]
     input_tokens: u64,
-    #[serde(default, alias = "completion_tokens")]
+    #[serde(alias = "completion_tokens")]
     output_tokens: u64,
-    #[serde(default)]
-    total_tokens: u64,
+    #[serde(default, deserialize_with = "deserialize_gitlab_token_total")]
+    total_tokens: Option<u64>,
+}
+
+fn deserialize_gitlab_token_total<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(Some)
+}
+
+#[derive(Default)]
+struct GitLabUsageEnvelope {
+    usage: Option<Box<serde_json::value::RawValue>>,
+    duplicate_usage: bool,
+}
+
+impl<'de> Deserialize<'de> for GitLabUsageEnvelope {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+            type Value = GitLabUsageEnvelope;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a GitLab Chat response object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut envelope = GitLabUsageEnvelope::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "usage" {
+                        if envelope.usage.is_some() {
+                            envelope.duplicate_usage = true;
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        } else {
+                            // Retain even null so a repeated key cannot erase
+                            // the earlier bill or become an omitted estimate.
+                            envelope.usage = Some(map.next_value()?);
+                        }
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+/// Decode acknowledged billing independently of tool and content admission.
+/// A gateway can charge for a reply whose local tool batch must be refused.
+/// Ambiguous or malformed usage must quarantine the spend account instead of
+/// becoming a retryable response error with a fabricated zero-dollar bill.
+fn gitlab_reported_usage(text: &str) -> Option<Usage> {
+    let envelope = serde_json::from_str::<GitLabUsageEnvelope>(text).ok()?;
+    let unavailable = |reason: &str| Usage {
+        billing: Some(BillingUsage::Unavailable {
+            reason: reason.to_string(),
+        }),
+        ..Usage::default()
+    };
+    if envelope.duplicate_usage {
+        return Some(unavailable("GitLab Chat reported duplicate usage metadata"));
+    }
+    let raw = envelope.usage?;
+    if !raw.get().trim_start().starts_with('{') {
+        return Some(unavailable("GitLab Chat reported non-object token usage"));
+    }
+    // Typed decoding rejects repeated fields, including an alias paired with
+    // its canonical name, without exposing untrusted values in diagnostics.
+    let Ok(usage) = serde_json::from_str::<GitLabReportedUsage>(raw.get()) else {
+        return Some(unavailable("GitLab Chat reported invalid token usage"));
+    };
+    let Some(total) = usage.input_tokens.checked_add(usage.output_tokens) else {
+        return Some(unavailable("GitLab Chat reported overflowing token usage"));
+    };
+    if usage.total_tokens.is_some_and(|reported| reported != total) {
+        return Some(unavailable("GitLab Chat reported inconsistent token usage"));
+    }
+    Some(Usage {
+        input: usage.input_tokens,
+        output: usage.output_tokens,
+        total_tokens: total,
+        ..Usage::default()
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,14 +200,11 @@ struct GitLabChatResponse {
     content: String,
     #[serde(default)]
     tool_calls: Vec<GitLabReportedToolCall>,
-    #[serde(default)]
-    usage: Option<GitLabReportedUsage>,
 }
 
 struct ParsedGitLabPayload {
     text: String,
     reported_tool_calls: Vec<crate::model::ToolCall>,
-    reported_usage: Option<Usage>,
 }
 
 fn parse_gitlab_payload(
@@ -144,7 +235,6 @@ fn parse_gitlab_payload(
             Ok(ParsedGitLabPayload {
                 text: response,
                 reported_tool_calls: Vec::new(),
-                reported_usage: None,
             })
         }
         value @ serde_json::Value::Object(_) => {
@@ -198,23 +288,9 @@ fn parse_gitlab_payload(
                     "GitLab Chat returned an empty success response",
                 ));
             }
-            let reported_usage = parsed.usage.map(|u| {
-                let total = if u.total_tokens > 0 {
-                    u.total_tokens
-                } else {
-                    u.input_tokens.saturating_add(u.output_tokens)
-                };
-                Usage {
-                    input: u.input_tokens,
-                    output: u.output_tokens,
-                    total_tokens: total,
-                    ..Usage::default()
-                }
-            });
             Ok(ParsedGitLabPayload {
                 text: response_text,
                 reported_tool_calls,
-                reported_usage,
             })
         }
         _ => Err(Error::provider(
@@ -870,6 +946,16 @@ impl GitLabProvider {
             ));
         }
 
+        let mut reported_usage = gitlab_reported_usage(&text);
+        if let Some(usage) = &mut reported_usage {
+            if let Some(observer) = &options.usage_observer {
+                observer.observe_authoritative(usage)?;
+            }
+            if let Some(BillingUsage::Unavailable { reason }) = &usage.billing {
+                return Err(Error::provider("gitlab", reason));
+            }
+        }
+
         // GitLab documents a JSON string response. Wrapper tolerance remains
         // for known self-hosted variants, and structured `<pi_tool_call>` blocks
         // bridge local tool calls when `context.tools` is populated.
@@ -911,13 +997,14 @@ impl GitLabProvider {
             .unwrap_or(u64::MAX)
             .div_ceil(4)
             .max(1);
-        let mut usage = parsed.reported_usage.unwrap_or_else(|| Usage {
+        let estimated_usage = reported_usage.is_none();
+        let mut usage = reported_usage.unwrap_or_else(|| Usage {
             input: estimated_input,
             output: estimated_output,
             total_tokens: estimated_input.saturating_add(estimated_output),
             ..Usage::default()
         });
-        if let Some(observer) = &options.usage_observer {
+        if estimated_usage && let Some(observer) = &options.usage_observer {
             observer.observe_authoritative(&mut usage)?;
         }
 
@@ -1139,6 +1226,58 @@ mod tests {
             description: "Test tool".to_string(),
             parameters: serde_json::json!({"type": "object"}),
         }
+    }
+
+    fn metered_gitlab_fixture(
+        body: String,
+    ) -> (
+        std::sync::Arc<dyn Provider>,
+        crate::cost::CostBudget,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind GitLab billing fixture");
+        let address = listener.local_addr().expect("billing fixture address");
+        let server = std::thread::spawn(move || {
+            let mut socket = accept_test_request(listener);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write GitLab billing response");
+        });
+        let entry = crate::models::ModelEntry {
+            model: crate::provider::Model {
+                id: "gitlab-duo-chat".to_string(),
+                name: "GitLab billing fixture".to_string(),
+                api: "gitlab-chat".to_string(),
+                provider: "gitlab".to_string(),
+                base_url: format!("http://{address}"),
+                reasoning: false,
+                input: vec![crate::provider::InputType::Text],
+                cost: crate::provider::ModelCost {
+                    input: 1_000_000.0,
+                    output: 1_000_000.0,
+                    ..crate::provider::ModelCost::default()
+                },
+                context_window: 32_768,
+                max_tokens: 4096,
+                headers: std::collections::HashMap::new(),
+            },
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            auth_header: true,
+            compat: None,
+            oauth_config: None,
+        };
+        let provider = crate::providers::create_provider(&entry, None).expect("catalog provider");
+        let budget = crate::cost::CostBudget::new(None, Some(11.0), 0.0).expect("cost budget");
+        (
+            crate::provider::guard_with_cost_budget(provider, budget.clone()),
+            budget,
+            server,
+        )
     }
 
     fn run_stream_bounded(
@@ -1840,6 +1979,214 @@ mod tests {
             err.contains("Failed to read GitLab response body (HTTP 200)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_gitlab_reported_usage_survives_rejected_content_and_tool_batches() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("Use the available tools.".to_string()),
+                timestamp: 1,
+            })],
+            vec![tool_definition("echo")],
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for body in [
+            r#"{"response":42,"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"response":"first","response":"second","usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"tool_calls":[{"name":"echo","arguments":[]}],"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"tool_calls":[{"id":"one","name":"echo","arguments":{}},{"id":"one","name":"echo","arguments":{"changed":true}}],"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"response":"<pi_tool_call>{\"id\":\"one\",\"name\":\"echo\",\"arguments\":{\"changed\":true}}</pi_tool_call>","tool_calls":[{"id":"one","name":"echo","arguments":{}}],"usage":{"input_tokens":5,"output_tokens":7}}"#,
+        ] {
+            let (provider, budget, server) = metered_gitlab_fixture(body.to_string());
+            let error = runtime
+                .block_on(provider.stream(&context, &options))
+                .map(|_| ())
+                .expect_err("invalid content must not publish a successful reply");
+            server.join().expect("billing fixture completed");
+            assert!(!error.is_session_persistence(), "{error}");
+            assert!(
+                (budget.spent() - 12.0).abs() < f64::EPSILON,
+                "a rejected reply still has its received bill"
+            );
+            assert!(
+                budget.snapshot().pending.abs() < f64::EPSILON,
+                "failed setup settles its bill"
+            );
+            assert!(matches!(
+                runtime.block_on(provider.stream(&context, &options)),
+                Err(Error::CostCap { .. })
+            ));
+            assert!(
+                (budget.spent() - 12.0).abs() < f64::EPSILON,
+                "refused re-entry must not charge twice"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gitlab_reported_bill_is_reserved_before_events_and_settled_once() {
+        use futures::TryStreamExt as _;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for usage in [
+            r#"{"input_tokens":5,"output_tokens":7,"total_tokens":12}"#,
+            r#"{"prompt_tokens":5,"completion_tokens":7}"#,
+        ] {
+            for consume in [false, true] {
+                let body = format!(r#"{{"response":"answer","usage":{usage}}}"#);
+                let (provider, budget, server) = metered_gitlab_fixture(body);
+                let output = runtime
+                    .block_on(provider.stream(&context, &options))
+                    .expect("valid finite reply");
+                server.join().expect("billing fixture completed");
+                assert!((budget.snapshot().pending - 12.0).abs() < f64::EPSILON);
+                assert!(budget.spent().abs() < f64::EPSILON);
+                assert!(matches!(
+                    runtime.block_on(provider.stream(&context, &options)),
+                    Err(Error::CostCap { .. })
+                ));
+                if consume {
+                    let events = runtime
+                        .block_on(output.try_collect::<Vec<_>>())
+                        .expect("valid completion events");
+                    assert!(matches!(
+                        events.last(),
+                        Some(StreamEvent::Done { message, .. })
+                            if message.usage.input == 5
+                                && message.usage.output == 7
+                                && message.usage.total_tokens == 12
+                                && (message.usage.cost.total - 12.0).abs() < f64::EPSILON
+                    ));
+                } else {
+                    drop(output);
+                }
+                assert!((budget.spent() - 12.0).abs() < f64::EPSILON);
+                assert!(budget.snapshot().pending.abs() < f64::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn test_gitlab_invalid_reported_usage_quarantines_model_spend() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for body in [
+            r#"{"response":"answer","usage":null}"#,
+            r#"{"response":"answer","usage":[5,7,12]}"#,
+            r#"{"response":"answer","usage":{}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":-5,"output_tokens":7}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":"private-billing-value"}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"input_tokens":0,"output_tokens":7}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"prompt_tokens":0,"output_tokens":7}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":7,"total_tokens":0}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":7,"total_tokens":null}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":18446744073709551615,"output_tokens":1}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":7},"usage":null}"#,
+            r#"{"response":"answer","usage":null,"usage":{"input_tokens":0,"output_tokens":0}}"#,
+        ] {
+            let (provider, budget, server) = metered_gitlab_fixture(body.to_string());
+            let error = runtime
+                .block_on(provider.stream(&context, &options))
+                .map(|_| ())
+                .expect_err("invalid usage cannot become an ordinary free reply");
+            server.join().expect("billing fixture completed");
+            assert!(error.is_session_persistence(), "{error}");
+            assert!(!error.to_string().contains("private-billing-value"));
+            assert!(budget.admit().is_err(), "ambiguous billing must block further spend");
+            assert!(runtime
+                .block_on(provider.stream(&context, &options))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn test_gitlab_absent_and_explicit_zero_usage_keep_distinct_billing_paths() {
+        use futures::TryStreamExt as _;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for (body, reported_zero) in [
+            (r#""answer""#, false),
+            (r#"{"response":"answer"}"#, false),
+            (
+                r#"{"response":"answer","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}"#,
+                true,
+            ),
+        ] {
+            let (provider, budget, server) = metered_gitlab_fixture(body.to_string());
+            let events = runtime.block_on(async {
+                provider
+                    .stream(&context, &options)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await
+            });
+            server.join().expect("billing fixture completed");
+            let events = events.expect("documented response or explicit zero bill");
+            let Some(StreamEvent::Done { message, .. }) = events.last() else {
+                panic!("missing successful terminal event");
+            };
+            if reported_zero {
+                assert_eq!(message.usage.total_tokens, 0);
+                assert!(budget.spent().abs() < f64::EPSILON);
+                assert!(budget.admit().is_ok());
+            } else {
+                assert!(message.usage.input > 0 && message.usage.output > 0);
+                assert!(budget.spent() > 0.0);
+                assert!((budget.spent() - message.usage.cost.total).abs() < f64::EPSILON);
+            }
+            assert!(budget.snapshot().pending.abs() < f64::EPSILON);
+        }
     }
 
     #[test]

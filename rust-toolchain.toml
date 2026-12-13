@@ -1,4 +1,8 @@
 # Pinned to a specific nightly so builds and lint results are reproducible.
+# Nightly is required for default builds: ftui-runtime enables unstable Unix
+# process APIs, including unix_send_signal. Cargo.toml's rust-version is only
+# a numeric lower bound; a newer stable or beta compiler does not satisfy the
+# channel requirement. Keep this file in the source-package include list.
 # The locked dependency graph requires Rust 1.97 or newer; the repository's
 # validated release toolchain is nightly-2026-08-31, the channel set below. An
 # unpinned `nightly` channel let clippy drift across toolchains: newer nightlies

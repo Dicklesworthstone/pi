@@ -2,6 +2,9 @@
 name = "pi_agent_rust"
 version = "0.9.0"
 edition = "2024"
+# Numeric lower bound only: default builds require the nightly channel pinned
+# in rust-toolchain.toml (ftui-runtime uses unstable Unix process APIs).
+# Cargo's rust-version field cannot express a required compiler channel.
 rust-version = "1.97"
 description = "Native AI coding agent CLI - Rust port of Pi Agent"
 authors = ["Jeffrey Emanuel"]
@@ -29,6 +32,8 @@ include = [
     # Compile-time unit-test fixture referenced by src/doctor.rs.
     "/tests/fixtures/agent_mail/schema_corrupt_health.json",
     "/Cargo.toml",
+    # Preserve the required nightly pin in extracted source packages too.
+    "/rust-toolchain.toml",
     "/LICENSE",
     "/README.md",
     # Trust root embedded by the native self-updater.
@@ -483,10 +488,10 @@ tikv-jemallocator = { version = "0.7", optional = true }
 [target.'cfg(unix)'.dependencies]
 filedescriptor = "=0.8.3"
 
-# FreeBSD: third-party libs live under /usr/local and rquickjs-sys doesn't
-# ship pre-generated bindings for this target, so regenerate at build time
-# via the `bindgen` feature (uses /usr/bin/clang from the base system).
-[target.'cfg(target_os = "freebsd")'.dependencies]
+# FreeBSD and NetBSD: rquickjs-sys doesn't ship pre-generated bindings for
+# these targets, so generate them at build time with Clang/libclang. pkgsrc
+# builds may need LIBCLANG_PATH set to their libclang installation directory.
+[target.'cfg(any(target_os = "freebsd", target_os = "netbsd"))'.dependencies]
 rquickjs = { version = "0.12.2", features = ["futures", "loader", "bindgen"] }
 
 # Android (including Termux on-device): rquickjs-sys 0.11 ships pre-generated

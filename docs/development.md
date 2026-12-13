@@ -2,9 +2,18 @@
 
 ## Building
 
-Pi release builds use the exact `nightly-2026-08-31` toolchain pinned in
-`rust-toolchain.toml`. The locked dependency graph requires Rust 1.97 or newer;
-use the repository pin so compiler and Clippy results remain reproducible.
+Pi's default build requires nightly Rust. Use the exact `nightly-2026-08-31`
+toolchain pinned in `rust-toolchain.toml` so compiler and Clippy results remain
+reproducible. `Cargo.toml`'s Rust 1.97 lower bound does not express a compiler
+channel: the default FrankenTUI runtime uses unstable Unix process APIs, so a
+newer stable or beta compiler does not satisfy the requirement.
+
+The pin is included in source packages, but packaging systems that invoke a
+system compiler directly must select nightly explicitly. FreeBSD and NetBSD
+also need a C toolchain and Clang/libclang for `rquickjs/bindgen`; set
+`LIBCLANG_PATH` to the directory containing libclang if automatic discovery
+does not find the pkgsrc installation. See the README's
+[source build requirements](../README.md#source-builds).
 
 The one authoritative quality entry point is the registered DSR recipe; it
 owns formatting, compiler checks, Clippy, tests, the installer regression,

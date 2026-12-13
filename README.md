@@ -1418,9 +1418,26 @@ command -v legacy-pi && legacy-pi --version
 
 ### Source builds
 
-Repository builds are tested with the exact toolchain pinned in
-`rust-toolchain.toml` (`nightly-2026-08-31`). The locked dependency graph
-requires Rust 1.97 or newer. Project builds are DSR-only:
+**Default source builds require nightly Rust**, including NetBSD/pkgsrc builds.
+Use the exact toolchain pinned in `rust-toolchain.toml`
+(`nightly-2026-08-31`). The `rust-version = "1.97"` entry in `Cargo.toml`
+expresses a numeric lower bound; Cargo cannot encode a required compiler
+channel there. The default FrankenTUI runtime uses unstable Unix process APIs,
+including `unix_send_signal`, so a newer stable or beta compiler alone does not
+satisfy the build requirements.
+
+The source package includes `rust-toolchain.toml`. Packaging systems that invoke
+a system Cargo/compiler directly must select the nightly toolchain explicitly;
+including the pin does not make an already-selected compiler switch channels.
+
+FreeBSD and NetBSD builds enable `rquickjs/bindgen` because `rquickjs-sys` does
+not provide pregenerated bindings for those targets. Supply a C toolchain and
+Clang/libclang with the target system headers at build time. If libclang is
+installed under a pkgsrc prefix that automatic discovery does not find, set
+`LIBCLANG_PATH` to the directory containing that installation's libclang shared
+library.
+
+Project builds are DSR-only:
 
 ```bash
 dsr quality --tool pi_agent_rust
@@ -3445,7 +3462,7 @@ Pi is honest about what it doesn't do:
 | **No GUI** | Terminal-only by design |
 | **Some extensions need npm stubs** | Common stubs are provided; unlisted npm packages still require a stub. See docs/planning/EXTENSIONS.md §8.1 |
 | **English-centric** | Works but not optimized for other languages |
-| **Pinned Rust toolchain** | Releases are validated with `nightly-2026-08-31`; locked dependencies require Rust 1.97+ |
+| **Nightly Rust required for source builds** | Default builds require the pinned `nightly-2026-08-31`; satisfying the numeric Rust 1.97+ lower bound with stable or beta is insufficient |
 
 ---
 

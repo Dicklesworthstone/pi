@@ -42,6 +42,8 @@ pub(super) struct PersistentStorage {
     roots: HashMap<String, Vec<StorageGrant>>,
     foreign_roots: HashMap<String, Vec<PathBuf>>,
     policy: Option<ExtensionPolicy>,
+    // A filtered JSON view, never a grant for the raw file or its parent.
+    pub(super) settings_section: Option<(String, PathBuf, &'static str)>,
 }
 
 fn denied(message: impl Into<String>) -> io::Error {
@@ -458,9 +460,47 @@ impl PersistentStorage {
         Ok(())
     }
 
+    fn read_settings_section(
+        &self,
+        path: &Path,
+        owner: Option<&str>,
+    ) -> io::Result<Option<String>> {
+        const LIMIT: u64 = 1024 * 1024;
+        let Some((id, file, key)) = &self.settings_section else {
+            return Ok(None);
+        };
+        if owner != Some(id.as_str()) || path != file {
+            return Ok(None);
+        }
+        if self.policy.as_ref().is_some_and(|policy| {
+            policy.evaluate_for("read", owner).decision != PolicyDecision::Allow
+        }) {
+            return Err(denied("settings read capability denied"));
+        }
+        // Honor foreign storage boundaries and always open the host-selected
+        // path through the same pinned, no-follow reader used for grants.
+        self.resolve(file, owner)?;
+        let (handle, parent) = open_read_file(file)?;
+        let mut bytes = Vec::new();
+        handle.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        parent.verify()?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(denied("agent settings exceed 1 MiB"));
+        }
+        let mut settings: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid agent settings JSON")
+        })?;
+        let mut result = serde_json::Map::new();
+        if let Some(section) = settings.get_mut(*key) {
+            result.insert((*key).to_owned(), section.take());
+        }
+        Ok(Some(serde_json::Value::Object(result).to_string()))
+    }
+
     pub(super) fn clear(&mut self) {
         self.roots.clear();
         self.foreign_roots.clear();
+        self.settings_section = None;
     }
 
     pub(super) fn is_registered(&self, path: &Path) -> bool {
@@ -1073,6 +1113,20 @@ pub(super) fn install(
     cwd: &str,
 ) -> rquickjs::Result<()> {
     ctx.globals().set(
+        "__pi_host_settings_section",
+        Func::from({
+            let state = Rc::clone(state);
+            move |ctx: Ctx<'_>, path: String| -> rquickjs::Result<Option<String>> {
+                let owner = current_extension_id(&ctx);
+                let result = state
+                    .borrow()
+                    .persistent_storage
+                    .read_settings_section(Path::new(&path), owner.as_deref());
+                result.map_err(|error| filesystem_error(&ctx, &path, "open", &error))
+            }
+        }),
+    )?;
+    ctx.globals().set(
         "__pi_host_persistent_storage_mkdtemp",
         Func::from({
             let state = Rc::clone(state);
@@ -1235,6 +1289,69 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_settings_view_is_owner_bound_and_never_grants_raw_file_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = crate::extensions::safe_canonicalize(temp.path());
+        let file = dir.join("settings.json");
+        let owner = Some("owner");
+        let mut storage = PersistentStorage {
+            settings_section: Some(("owner".to_string(), file.clone(), "contextPaging")),
+            ..Default::default()
+        };
+        assert_eq!(
+            storage
+                .read_settings_section(&file, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        std::fs::write(
+            &file,
+            br#"{"private":12,"contextPaging":{"enabled":false,"tokenBudget":4000}}"#,
+        )
+        .unwrap();
+        let view = storage
+            .read_settings_section(&file, owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&view).unwrap(),
+            serde_json::json!({"contextPaging":{"enabled":false,"tokenBudget":4000}})
+        );
+        assert!(storage.resolve(&file, owner).unwrap().is_none());
+        assert!(!storage.allows(&file, owner, "read"));
+        assert!(
+            storage
+                .read_settings_section(&file, Some("peer"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .read_settings_section(&dir.join("other.json"), owner)
+                .unwrap()
+                .is_none()
+        );
+        let mut policy = ExtensionPolicy::default();
+        policy.deny_caps.push("read".to_string());
+        storage.set_policy(Some(policy));
+        assert_eq!(
+            storage
+                .read_settings_section(&file, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        storage.clear();
+        assert!(
+            storage
+                .read_settings_section(&file, owner)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn descriptor_snapshot_uses_open_file_after_path_replacement() {

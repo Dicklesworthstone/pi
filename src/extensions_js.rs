@@ -10415,6 +10415,13 @@ export function copyToClipboard(_text) {
 }
 
 export function getAgentDir() {
+  // The host assigns <agentDir>/extension-data/<id> even if env is denied.
+  // Respect its configured directory without exposing environment variables.
+  const dataDir = globalThis.pi?.dataDir;
+  if (typeof dataDir === "string") {
+    const match = /^(.*)[\\/]extension-data[\\/][^\\/]+$/.exec(dataDir);
+    if (match) return match[1];
+  }
   const home =
     globalThis.pi && globalThis.pi.env && typeof globalThis.pi.env.get === "function"
       ? globalThis.pi.env.get("HOME") || globalThis.pi.env.get("USERPROFILE")
@@ -14631,6 +14638,13 @@ export function readFileSync(path, encoding) {
     }
     const bytes = Buffer.from(copy.buffer);
     return selected === undefined ? bytes : bytes.toString(selected);
+  }
+  // Read an explicitly granted settings section as JSON. Native code
+  // matches both the current owner and the exact host-selected path.
+  if (typeof path === "string" && path.endsWith("settings.json") &&
+      typeof globalThis.__pi_host_settings_section === "function") {
+    const section = globalThis.__pi_host_settings_section(path);
+    if (typeof section === "string") return __pi_vfs.decodeBytes(Buffer.from(section), encoding);
   }
   const resolved = __pi_vfs.resolvePathForRead(path, true);
   let bytes = __pi_vfs.isPersistentPath(resolved) ? undefined : __pi_vfs.files.get(resolved)?.bytes;
@@ -24940,6 +24954,16 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
             .map_err(|error| Error::extension(format!("Invalid persistent storage grant: {error}")))
     }
 
+    /// Expose only the approved top-level setting to this runtime's owner.
+    pub(crate) fn allow_agent_settings_section(&self, owner: &str, key: &'static str) {
+        if self.owner_extension_id.as_deref() == Some(owner)
+            && let Some(dir) = self.agent_directory()
+        {
+            self.module_state.borrow_mut().persistent_storage.settings_section =
+                Some((owner.to_owned(), dir.join("settings.json"), key));
+        }
+    }
+
     /// Grant read-only access to one host configuration file. Its parent is a
     /// protected namespace, not a directory read grant or a module search root.
     /// Missing files remain missing; registration never creates host paths.
@@ -25023,6 +25047,10 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
         if sanitized_id.is_empty() {
             return None;
         }
+        Some(self.agent_directory()?.join("extension-data").join(sanitized_id))
+    }
+
+    fn agent_directory(&self) -> Option<PathBuf> {
         let is_win_env = uses_windows_environment(&self.config.env);
         let configured_agent_dir =
             configured_environment_value(&self.config.env, "PI_CODING_AGENT_DIR", is_win_env)
@@ -25037,7 +25065,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
                     .join(".pi")
                     .join("agent")
             });
-        let agent_dir = configured_agent_dir
+        configured_agent_dir
             .map(|dir| crate::extensions::safe_canonicalize(&dir))
             .or(configured_home_agent_dir)
             .or_else(|| {
@@ -25046,8 +25074,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
                     .filter(|value| !value.trim().is_empty())
                     .map(|dir| crate::extensions::safe_canonicalize(Path::new(&dir)))
             })
-            .or_else(|| self.application_storage_root(Path::new("agent")))?;
-        Some(agent_dir.join("extension-data").join(sanitized_id))
+            .or_else(|| self.application_storage_root(Path::new("agent")))
     }
 
     /// Register a peer extension root as an ownership boundary without
@@ -27562,6 +27589,7 @@ Object.defineProperty(globalThis, '__pi_session_identity', {
     enumerable: false,
 });
 let __pi_current_system_prompt = null;
+let __pi_host_tool_catalog = null;
 
 // Async task tracking for Rust-driven calls (tool exec, command exec, event dispatch).
 // task_id -> { status: 'pending'|'resolved'|'rejected', value?, error? }
@@ -27747,6 +27775,7 @@ function __pi_reset_extension_runtime_state(bridge_secret) {
     __pi_session_identity.file = null;
     __pi_session_identity.dir = null;
     __pi_current_system_prompt = null;
+    __pi_host_tool_catalog = null;
 
     const after = __pi_runtime_registry_snapshot();
     const clean =
@@ -28764,10 +28793,31 @@ function __pi_set_active_tools(tools) {
     } catch (_) {}
 }
 
+// Only expose public schemas. A guest editing its returned parameters must
+// not change input validation, another handler's view, or the next request.
+function __pi_get_all_tools() {
+    const tools = new Map();
+    const add = (tool) => {
+        if (!tool || typeof tool.name !== 'string') return;
+        tools.set(tool.name, {
+            name: tool.name,
+            description: typeof tool.description === 'string' ? tool.description : '',
+            parameters: tool.parameters || { type: 'object', properties: {} },
+        });
+    };
+    for (const tool of __pi_host_tool_catalog?.extensions || []) add(tool);
+    for (const tool of __pi_get_registered_tools()) add(tool);
+    for (const tool of __pi_host_tool_catalog?.request || []) add(tool);
+    return JSON.parse(JSON.stringify(Array.from(tools.values())));
+}
+
 function __pi_get_active_tools() {
     const ext = __pi_current_extension_or_throw();
-    if (!Array.isArray(ext.activeTools)) return undefined;
-    return ext.activeTools.slice();
+    const catalog = __pi_host_tool_catalog;
+    if (catalog?.request) return catalog.request.map((tool) => tool.name);
+    if (Array.isArray(ext.activeTools)) return ext.activeTools.slice();
+    if (catalog?.active) return catalog.active.slice();
+    return __pi_get_all_tools().map((tool) => tool.name);
 }
 
 function __pi_get_model() {
@@ -29397,6 +29447,12 @@ function __pi_make_extension_ctx(ctx_payload) {
         }
     }
 
+    __pi_host_tool_catalog = {
+        extensions: Array.isArray(ctx_payload?.extensionTools) ? ctx_payload.extensionTools : [],
+        request: Array.isArray(ctx_payload?.requestTools) ? ctx_payload.requestTools : null,
+        active: Array.isArray(ctx_payload?.activeTools) ? ctx_payload.activeTools : null,
+    };
+    const projectTrusted = ctx_payload?.projectTrusted === true;
     const sessionManager = {
         getEntries: () => entries,
         getBranch: () => branch,
@@ -29418,6 +29474,7 @@ function __pi_make_extension_ctx(ctx_payload) {
         },
         ui: __pi_make_extension_ui(hasUI),
         sessionManager: sessionManager,
+        isProjectTrusted: () => projectTrusted,
         model: model,
         getSystemPrompt: () => __pi_current_system_prompt,
         getContextUsage: () => contextUsage === undefined ? undefined : { ...contextUsage },
@@ -30662,6 +30719,7 @@ const __pi_events_hostcall = __pi_make_hostcall(__pi_events_native);
     getFlag: __pi_get_flag,
     setActiveTools: __pi_set_active_tools,
     getActiveTools: __pi_get_active_tools,
+    getAllTools: __pi_get_all_tools,
     getModel: __pi_get_model,
     setModel: __pi_set_model,
     getThinkingLevel: __pi_get_thinking_level,
@@ -35019,8 +35077,8 @@ mod tests {
         // active native codec and any backpressured write acknowledgement.
         (
             BRIDGE_RECEIPT,
-            341_339,
-            "c834d30bcddc5730bc5c72a77b98e88819420d8ac1618963ba21ce4178bf8d3e",
+            342_917,
+            "c26851c5f0e20e8ed40c6f68daf7aa38b7240683321cbccd036a73c19040953a",
         ),
         // Demand-driven file reads add byte ranges and owned descriptor cleanup.
         // Incremental write acknowledgements, descriptor ownership and amortized
@@ -35037,8 +35095,8 @@ mod tests {
         // Exact-source diagnostics cover these edits; native DSR is pending.
         (
             "node:fs",
-            130_323,
-            "cae90abee210aab1510efbc74c3e7095b967205b7db9d60b3e6765d997a6752d",
+            130_767,
+            "bfc74edd19a8f8b389e433e5d39fc92053df84777cf2fb4261ead47412a9401e",
         ),
         // Recursive chokidar adapters reuse the admitted polling lifecycle.
         // The bridge adds a read-only reset generation and scheduler clock;
@@ -35103,8 +35161,8 @@ mod tests {
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
             "@mariozechner/pi-coding-agent",
-            36_978,
-            "38196d886547566635901ddfb7366a8bf565c74e8cb398dbfee8c554940d25c1",
+            37_320,
+            "0627b1ba8c0524d328250b2bb93a3681e92f9c60d9f41cb2e7f2e18faf34d7fd",
         ),
         (
             "@mariozechner/pi-tui",

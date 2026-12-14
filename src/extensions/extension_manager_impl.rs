@@ -191,6 +191,7 @@ impl ExtensionManager {
             mcp_servers: inner.mcp_servers.clone(),
             flags: inner.flags.clone(),
             cwd: inner.cwd.clone(),
+            project_trusted: inner.project_trusted,
             model_registry_values: inner.model_registry_values.clone(),
             current_provider: inner.current_provider.clone(),
             current_model_id: inner.current_model_id.clone(),
@@ -3114,7 +3115,21 @@ impl ExtensionManager {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.cwd.as_deref() != Some(cwd.as_str()) {
+            guard.project_trusted = false;
+        }
         guard.cwd = Some(cwd);
+        guard.ctx_generation = guard.ctx_generation.wrapping_add(1);
+        self.refresh_snapshot_with_guard_release(guard);
+    }
+
+    /// Update the project admission observed by subsequent extension hooks.
+    pub fn set_project_trusted(&self, trusted: bool) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.project_trusted = trusted && guard.cwd.is_some();
         guard.ctx_generation = guard.ctx_generation.wrapping_add(1);
         self.refresh_snapshot_with_guard_release(guard);
     }
@@ -3845,6 +3860,7 @@ impl ExtensionManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.active_tools = Some(tools);
+        guard.ctx_generation = guard.ctx_generation.wrapping_add(1);
         self.refresh_snapshot_with_guard_release(guard);
     }
 
@@ -5383,6 +5399,13 @@ impl ExtensionManager {
 
         let mut ctx = serde_json::Map::new();
         ctx.insert("hasUI".into(), Value::Bool(has_ui));
+        ctx.insert("projectTrusted".into(), Value::Bool(snap.project_trusted));
+        if !snap.all_tool_defs.is_empty() {
+            ctx.insert("extensionTools".into(), Value::Array(snap.all_tool_defs.clone()));
+        }
+        if let Some(active) = &snap.active_tools {
+            ctx.insert("activeTools".into(), json!(active));
+        }
         if let Some(cwd) = cwd_override.or_else(|| {
             std::env::current_dir()
                 .ok()

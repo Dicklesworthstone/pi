@@ -15932,6 +15932,14 @@ async fn build_js_runtime_shards(
             .iter()
             .find(|(owner, _)| owner == &extension_id)
         {
+            // Only the admitted, unambiguous installed package may consume
+            // this settings section. Never grant access to the agent directory.
+            if namespaces
+                .iter()
+                .any(|ns| ns == Path::new("@rochecompaan/pi-context-paging"))
+            {
+                runtime.allow_agent_settings_section(&extension_id, "contextPaging");
+            }
             roots.extend(
                 namespaces
                     .iter()
@@ -25527,6 +25535,7 @@ pub(crate) struct RegistrySnapshot {
     pub flags: Vec<Value>,
     /// Current working directory.
     pub cwd: Option<String>,
+    pub project_trusted: bool,
     /// Model registry key-value pairs.
     pub model_registry_values: HashMap<String, String>,
     /// Current provider identifier.
@@ -25666,6 +25675,7 @@ struct ExtensionManagerInner {
     mcp_servers: Vec<Value>,
     flags: Vec<Value>,
     cwd: Option<String>,
+    project_trusted: bool,
     model_registry_values: HashMap<String, String>,
     current_provider: Option<String>,
     current_model_id: Option<String>,

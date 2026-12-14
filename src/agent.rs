@@ -8525,6 +8525,8 @@ pub struct AgentSession {
     /// runners that own the session (RPC loop, classic TUI) use it to pick up
     /// servers extensions register after startup (`registerMcpServer`).
     mcp_manager: Option<Arc<crate::mcp::McpManager>>,
+    /// Host admission applies only to the project for which it was established.
+    extension_trusted_project: Option<std::path::PathBuf>,
     extensions_is_streaming: Arc<AtomicBool>,
     extensions_is_compacting: Arc<AtomicBool>,
     extensions_turn_active: Arc<AtomicBool>,
@@ -23738,6 +23740,7 @@ impl AgentSession {
             extensions: None,
             extension_startup_timeout_ms: EXTENSION_STARTUP_EVENT_TIMEOUT_MS,
             mcp_manager: None,
+            extension_trusted_project: None,
             extensions_is_streaming: Arc::new(AtomicBool::new(false)),
             extensions_is_compacting: Arc::new(AtomicBool::new(false)),
             extensions_turn_active: Arc::new(AtomicBool::new(false)),
@@ -28130,6 +28133,12 @@ impl AgentSession {
         })
     }
 
+    /// Supply the host's project settings decision before extension startup.
+    /// Embedded sessions without a decision default to global settings only.
+    pub fn set_extension_project_trust(&mut self, cwd: &std::path::Path, trusted: bool) {
+        self.extension_trusted_project = trusted.then(|| cwd.to_path_buf());
+    }
+
     pub async fn enable_extensions(
         &mut self,
         enabled_tools: &[&str],
@@ -28396,6 +28405,7 @@ impl AgentSession {
         if let Some(handler) = host.ui_handler {
             manager.set_ui_handler(handler);
         }
+        manager.set_project_trusted(self.extension_trusted_project.as_deref() == Some(cwd));
         manager.set_policy_prompt_persistence(host.persist_permission_decisions);
         tools
             .snapshot()

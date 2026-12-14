@@ -3316,6 +3316,7 @@ async fn run(
             "Resolved extension repair policy for runtime"
         );
         maybe_print_extension_policy_migration_notice(&resolved_ext_policy);
+        agent_session.set_extension_project_trust(&cwd, workspace_trusted);
         agent_session
             .enable_extensions_with_policy(
                 &enabled_tools,

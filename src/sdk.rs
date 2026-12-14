@@ -5793,6 +5793,7 @@ pub(crate) async fn create_agent_session_deferred_mcp(
         let resolved_repair_policy =
             config.resolve_repair_policy_with_metadata(options.repair_policy.as_deref());
 
+        agent_session.set_extension_project_trust(&cwd, workspace_trusted);
         agent_session
             .enable_extensions_with_policy(
                 &enabled_tools,

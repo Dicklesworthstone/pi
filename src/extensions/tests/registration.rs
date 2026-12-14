@@ -1169,10 +1169,7 @@ fn session_history_hostcalls_prepare_lazy_history_and_reject_incomplete_reads() 
                     };
                     match outcome {
                         HostcallOutcome::Success(value) => {
-                            assert!(
-                                !corrupt,
-                                "{op} returned partial history after corruption",
-                            );
+                            assert!(!corrupt, "{op} returned partial history after corruption");
                             let entries = value.as_array().unwrap();
                             assert_eq!(entries.len(), 2);
                             let first = if op == "get_messages" {
@@ -1185,11 +1182,11 @@ fn session_history_hostcalls_prepare_lazy_history_and_reject_incomplete_reads() 
                         HostcallOutcome::Error { message, .. } => {
                             assert!(
                                 corrupt && message.contains("V2 rehydration failed"),
-                                "{op}: {message}",
+                                "{op}: {message}"
                             );
                         }
                         HostcallOutcome::StreamChunk { .. } => {
-                            panic!("history must not stream partial rows");
+                            panic!("history must not stream partial rows")
                         }
                     }
                 }

@@ -13,6 +13,212 @@ struct ContextRequest {
     system_prompt: String,
 }
 
+const EXTENSION_MAX_SAFE_TOKENS: u64 = 9_007_199_254_740_991;
+
+/// Paging calibrates against provider usage plus the persistent tail, not an
+/// estimate of the whole outgoing request. Work from the already prepared
+/// branch, so restores and compactions cannot revive a cached measurement.
+fn context_usage_for_branch(
+    payload: &Value,
+    request_usage: ExtensionContextUsage,
+) -> ExtensionContextUsage {
+    let Some(branch) = payload.get("sessionBranch").and_then(Value::as_array) else {
+        // Standalone agents have no authoritative session projection.
+        return request_usage;
+    };
+    let model = payload.get("model");
+    let provider = model
+        .and_then(|model| model.get("provider"))
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.is_empty());
+    let model_id = model
+        .and_then(|model| model.get("id"))
+        .and_then(Value::as_str)
+        .filter(|model_id| !model_id.is_empty());
+    let api = model
+        .and_then(|model| model.get("api"))
+        .and_then(Value::as_str)
+        .filter(|api| !api.is_empty());
+    let mut trailing_tokens = Some(0_u64);
+    for entry in branch.iter().rev() {
+        let kind = entry.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("compaction" | "context_edit")) {
+            return request_usage.with_tokens(None);
+        }
+        if kind == Some("message")
+            && let Some(message) = entry.get("message").filter(|value| value.is_object())
+            && message.get("role").and_then(Value::as_str) == Some("assistant")
+            && !matches!(
+                message.get("stopReason").and_then(Value::as_str),
+                Some("aborted" | "error")
+            )
+        {
+            // Never search past a successful response from another reader for
+            // an older, superficially matching usage checkpoint. Older session
+            // entries may omit api, so compare it only when both sides know it.
+            let message_api = message
+                .get("api")
+                .and_then(Value::as_str)
+                .filter(|api| !api.is_empty());
+            if provider.is_none()
+                || model_id.is_none()
+                || message.get("provider").and_then(Value::as_str) != provider
+                || message.get("model").and_then(Value::as_str) != model_id
+                || matches!((api, message_api), (Some(active), Some(previous)) if active != previous)
+            {
+                return request_usage.with_tokens(None);
+            }
+            match extension_reported_tokens(message) {
+                Ok(Some(measured)) => {
+                    let tokens = trailing_tokens
+                        .and_then(|tail| measured.checked_add(tail))
+                        .filter(|tokens| *tokens <= EXTENSION_MAX_SAFE_TOKENS);
+                    return request_usage.with_tokens(tokens);
+                }
+                Err(()) => return request_usage.with_tokens(None),
+                Ok(None) => {}
+            }
+        }
+        trailing_tokens = trailing_tokens.and_then(|tail| {
+            tail.checked_add(extension_entry_tokens(entry)?)
+        });
+    }
+    // Without a successful positive measurement, the extension cannot have a
+    // persistent calibration anchor. Retain the native first-request estimate.
+    request_usage
+}
+
+fn extension_reported_tokens(message: &Value) -> std::result::Result<Option<u64>, ()> {
+    let Some(usage) = message.get("usage").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let total = usage.get("totalTokens").filter(|value| !value.is_null());
+    let total = match total {
+        Some(value) => value.as_u64().ok_or(())?,
+        None => 0,
+    };
+    let tokens = if total > 0 {
+        total
+    } else {
+        let mut sum = 0_u64;
+        for field in ["input", "output", "cacheRead", "cacheWrite"] {
+            let Some(value) = usage.get(field).and_then(Value::as_u64) else {
+                return Ok(None);
+            };
+            sum = sum.checked_add(value).ok_or(())?;
+        }
+        sum
+    };
+    if tokens > EXTENSION_MAX_SAFE_TOKENS {
+        return Err(());
+    }
+    Ok((tokens > 0).then_some(tokens))
+}
+
+fn extension_utf16_chars(text: &str) -> Option<u64> {
+    u64::try_from(text.encode_utf16().count()).ok()
+}
+
+fn extension_content_chars(content: Option<&Value>) -> Option<u64> {
+    match content {
+        None | Some(Value::Null) => Some(0),
+        Some(Value::String(text)) => extension_utf16_chars(text),
+        Some(Value::Array(blocks)) => blocks.iter().try_fold(0_u64, |chars, block| {
+            let count = match block.get("type").and_then(Value::as_str) {
+                Some("text") => extension_utf16_chars(block.get("text")?.as_str()?)?,
+                Some("image") => 4_800,
+                _ => 0,
+            };
+            chars.checked_add(count)
+        }),
+        _ => None,
+    }
+}
+
+/// Integer JSON values have the same serialization length in serde and JS.
+/// Decline fractional/oversized numbers rather than pretend a Rust rendering
+/// is JSON.stringify's rendering. Depth is bounded independently of input size.
+fn extension_json_chars(value: &Value) -> Option<u64> {
+    fn exact_numbers(value: &Value, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        match value {
+            Value::Number(number) => number
+                .as_i64()
+                .is_some_and(|number| number.unsigned_abs() <= EXTENSION_MAX_SAFE_TOKENS),
+            Value::Array(values) => values.iter().all(|value| exact_numbers(value, depth + 1)),
+            Value::Object(values) => values.values().all(|value| exact_numbers(value, depth + 1)),
+            _ => true,
+        }
+    }
+    if !exact_numbers(value, 0) {
+        return None;
+    }
+    extension_utf16_chars(&serde_json::to_string(value).ok()?)
+}
+
+fn extension_message_tokens(message: &Value) -> Option<u64> {
+    let chars = match message.get("role").and_then(Value::as_str) {
+        Some("system") => {
+            let mut chars = extension_content_chars(message.get("content"))?;
+            if let Some(sections) = message.get("sections").filter(|value| !value.is_null()) {
+                for section in sections.as_object()?.values() {
+                    if !section.is_null() {
+                        chars = chars.checked_add(extension_utf16_chars(section.as_str()?)?)?;
+                    }
+                }
+            }
+            if let Some(tools) = message.get("toolsAdded").filter(|value| !value.is_null()) {
+                chars = chars.checked_add(extension_json_chars(tools)?)?;
+            }
+            chars
+        }
+        Some("user" | "custom" | "toolResult") => {
+            extension_content_chars(message.get("content"))?
+        }
+        Some("assistant") => {
+            let Some(content) = message.get("content").filter(|value| !value.is_null()) else {
+                return Some(0);
+            };
+            content.as_array()?.iter().try_fold(0_u64, |chars, block| {
+                let count = match block.get("type").and_then(Value::as_str) {
+                    Some("text") => extension_utf16_chars(block.get("text")?.as_str()?)?,
+                    Some("thinking") => extension_utf16_chars(block.get("thinking")?.as_str()?)?,
+                    Some("toolCall") => extension_utf16_chars(block.get("name")?.as_str()?)?
+                        .checked_add(extension_json_chars(block.get("arguments")?)?)?,
+                    _ => 0,
+                };
+                chars.checked_add(count)
+            })?
+        }
+        Some("bashExecution") => extension_utf16_chars(message.get("command")?.as_str()?)?
+            .checked_add(extension_utf16_chars(message.get("output")?.as_str()?)?)?,
+        Some("branchSummary" | "compactionSummary") => {
+            extension_utf16_chars(message.get("summary")?.as_str()?)?
+        }
+        _ => 0,
+    };
+    Some(chars.div_ceil(4))
+}
+
+fn extension_entry_tokens(entry: &Value) -> Option<u64> {
+    match entry.get("type").and_then(Value::as_str) {
+        Some("message") => entry
+            .get("message")
+            .filter(|message| message.is_object())
+            .map_or(Some(0), extension_message_tokens),
+        Some("custom_message") => {
+            extension_content_chars(entry.get("content")).map(|chars| chars.div_ceil(4))
+        }
+        Some("branch_summary") => match entry.get("summary") {
+            None | Some(Value::Null) => Some(0),
+            Some(summary) => extension_utf16_chars(summary.as_str()?).map(|chars| chars.div_ceil(4)),
+        },
+        _ => Some(0),
+    }
+}
+
 struct PendingExtensionUiLease {
     inner: Arc<Mutex<ExtensionManagerInner>>,
     id: String,
@@ -5671,7 +5877,7 @@ impl ExtensionManager {
                     payload["requestTools"] = Value::Array(request.tools);
                     payload["requestSystemPrompt"] = Value::String(request.system_prompt);
                     if let Some(usage) = request.usage {
-                        payload["contextUsage"] = json!(usage);
+                        payload["contextUsage"] = json!(context_usage_for_branch(&payload, usage));
                     }
                 }
                 Arc::new(payload)
@@ -6473,6 +6679,155 @@ fn merge_wasm_event_response(event_name: &str, response: &mut Option<Value>, val
         .is_some_and(|current| session_event_response_cancels(event_name, current))
     {
         *response = Some(value);
+    }
+}
+
+#[cfg(test)]
+mod context_usage_tests {
+    use super::{context_usage_for_branch, extension_message_tokens};
+    use crate::extensions::ExtensionContextUsage;
+    use serde_json::{Value, json};
+
+    fn anchor(provider: &str, model: &str) -> Value {
+        json!({
+            "type": "message", "id": "response",
+            "message": {
+                "role": "assistant", "provider": provider, "model": model, "api": "api",
+                "content": [{"type": "text", "text": "response"}], "stopReason": "stop",
+                "usage": {"input": 14_000, "output": 1_000, "cacheRead": 0,
+                          "cacheWrite": 0, "totalTokens": 15_000}
+            }
+        })
+    }
+
+    fn observe(branch: Vec<Value>) -> Value {
+        serde_json::to_value(context_usage_for_branch(
+            &json!({"model": {"provider": "p", "id": "m", "api": "api"}, "sessionBranch": branch}),
+            ExtensionContextUsage::from_tokens(101_500, 128_000).unwrap(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn context_usage_keeps_the_provider_basis_and_only_adds_the_persistent_tail() {
+        let usage = observe(vec![
+            json!({"type": "message", "message": {"role": "user", "content": "o".repeat(360_000)}}),
+            anchor("p", "m"),
+            json!({"type": "message", "message": {"role": "user", "content": "n".repeat(2_000)}}),
+        ]);
+        assert_eq!(usage["tokens"], 15_500);
+        assert_eq!(usage["contextWindow"], 128_000);
+        assert!(usage["percent"].as_f64().unwrap() > 12.0);
+        assert!(usage["percent"].as_f64().unwrap() < 13.0);
+
+        // No measurement yet: the native estimate still describes fresh input.
+        assert_eq!(observe(Vec::new())["tokens"], 101_500);
+        let unscoped = serde_json::to_value(context_usage_for_branch(
+            &json!({}),
+            ExtensionContextUsage::from_tokens(101_500, 128_000).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(unscoped["tokens"], 101_500);
+    }
+
+    #[test]
+    fn context_usage_refuses_invalidated_foreign_and_ambiguous_measurements() {
+        let mut branches = vec![
+            vec![anchor("p", "m"), json!({"type": "compaction", "summary": "changed"})],
+            vec![anchor("p", "m"), json!({"type": "context_edit", "targetId": "response"})],
+            vec![anchor("p", "m"), anchor("other-provider", "m")],
+            vec![anchor("p", "m"), anchor("p", "m-alias")],
+        ];
+        let mut different_api = anchor("p", "m");
+        different_api["message"]["api"] = json!("different-api");
+        branches.push(vec![anchor("p", "m"), different_api]);
+        let mut oversized = anchor("p", "m");
+        oversized["message"]["usage"]["totalTokens"] = json!(9_007_199_254_740_992_u64);
+        branches.push(vec![oversized]);
+        let mut unsupported = anchor("p", "m");
+        unsupported["message"]["usage"] = json!({
+            "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0
+        });
+        unsupported["message"]["content"] = json!([
+            {"type": "toolCall", "name": "tool", "arguments": {"fraction": 0.1}}
+        ]);
+        branches.push(vec![anchor("p", "m"), unsupported]);
+        for branch in branches {
+            let usage = observe(branch);
+            assert_eq!(usage["tokens"], Value::Null, "{usage}");
+            assert_eq!(usage["percent"], Value::Null, "{usage}");
+            assert_eq!(usage["contextWindow"], 128_000, "{usage}");
+        }
+
+        // A successful response after an invalidation supplies a new basis.
+        let usage = observe(vec![json!({"type": "compaction"}), anchor("p", "m")]);
+        assert_eq!(usage["tokens"], 15_000);
+        let mut older_message = anchor("p", "m");
+        older_message["message"].as_object_mut().unwrap().remove("api");
+        assert_eq!(observe(vec![older_message.clone()])["tokens"], 15_000);
+        older_message["message"]["api"] = json!("");
+        assert_eq!(observe(vec![older_message])["tokens"], 15_000);
+        let older_model = serde_json::to_value(context_usage_for_branch(
+            &json!({"model": {"provider": "p", "id": "m"},
+                    "sessionBranch": [anchor("p", "m")]}),
+            ExtensionContextUsage::from_tokens(101_500, 128_000).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(older_model["tokens"], 15_000);
+    }
+
+    #[test]
+    fn context_usage_ignores_failed_measurements_and_preserves_cached_usage_components() {
+        let mut branch = vec![anchor("p", "m")];
+        for reason in ["error", "aborted"] {
+            let mut failed = anchor("foreign", "foreign");
+            failed["message"]["stopReason"] = json!(reason);
+            failed["message"]["usage"]["totalTokens"] = json!(999_999);
+            failed["message"]["content"] = json!([{"type": "text", "text": "tail"}]);
+            branch.push(failed);
+        }
+        assert_eq!(observe(branch)["tokens"], 15_002);
+        let mut measured = anchor("p", "m");
+        measured["message"]["usage"] = json!({
+            "input": 10, "output": 20, "cacheRead": 30, "cacheWrite": 40, "totalTokens": 0
+        });
+        assert_eq!(observe(vec![measured.clone()])["tokens"], 100);
+        measured["message"]["usage"]["totalTokens"] = json!(50);
+        assert_eq!(observe(vec![measured])["tokens"], 50);
+    }
+
+    #[test]
+    fn context_usage_tail_costs_match_content_estimates_without_serializing_metadata() {
+        let large = "encoded".repeat(40_000);
+        let usage = observe(vec![
+            anchor("p", "m"),
+            json!({"type": "message", "message": {
+                "role": "toolResult", "content": [
+                    {"type": "text", "text": "abcd"},
+                    {"type": "image", "data": large, "mimeType": "image/png"}
+                ], "details": large
+            }}),
+            json!({"type": "custom_message", "content": "😀😀😀", "details": large}),
+            json!({"type": "branch_summary", "summary": "12345"}),
+            json!({"type": "custom", "data": large}),
+        ]);
+        assert_eq!(usage["tokens"], 16_205);
+        for (message, expected) in [
+            (json!({"role": "user", "content": ""}), 0),
+            (json!({"role": "assistant", "content": null}), 0),
+            (json!({"role": "bashExecution", "command": "ls", "output": "file"}), 2),
+            (json!({"role": "compactionSummary", "summary": "12345"}), 2),
+            (json!({"role": "system", "content": "abcd",
+                    "sections": {"identity": "efgh", "rules": "ijkl", "empty": ""},
+                    "toolsAdded": [{"name": "t"}]}), 7),
+            (json!({"role": "assistant", "content": [
+                {"type": "text", "text": "abcd", "textSignature": large},
+                {"type": "thinking", "thinking": "12345678", "thinkingSignature": large},
+                {"type": "toolCall", "name": "read", "arguments": {"q": "x"}}
+            ]}), 7),
+        ] {
+            assert_eq!(extension_message_tokens(&message), Some(expected), "{message}");
+        }
     }
 }
 

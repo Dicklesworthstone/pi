@@ -1038,16 +1038,17 @@ pub struct SessionActionOrigin {
     generation: u64,
 }
 
-/// Usage of the active request's model context before extension transforms.
+/// A fresh context-usage snapshot for one extension dispatch.
 ///
-/// Supplied by the agent for one dispatch, never retained in the session-context
-/// cache. Tokens are a model-aware estimate, not cumulative billing usage.
+/// Session-backed measurements retain the latest successful provider usage and
+/// estimate its persistent tail. Unknown tokens preserve the reader's window
+/// without mislabeling a different whole-history estimate as measured usage.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExtensionContextUsage {
-    tokens: u64,
+    tokens: Option<u64>,
     context_window: u32,
-    percent: f64,
+    percent: Option<f64>,
 }
 
 impl ExtensionContextUsage {
@@ -1061,10 +1062,20 @@ impl ExtensionContextUsage {
         #[allow(clippy::cast_precision_loss)]
         let percent = tokens as f64 / f64::from(context_window) * 100.0;
         Some(Self {
-            tokens,
+            tokens: Some(tokens),
             context_window,
-            percent,
+            percent: Some(percent),
         })
+    }
+
+    fn with_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.tokens = tokens;
+        #[allow(clippy::cast_precision_loss)] // A display percentage, not a billing quantity.
+        {
+            self.percent =
+                tokens.map(|tokens| tokens as f64 / f64::from(self.context_window) * 100.0);
+        }
+        self
     }
 }
 

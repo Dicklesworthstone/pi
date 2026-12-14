@@ -42,8 +42,8 @@ async fn read_paging_archive(manager: &ExtensionManager, route: u8) -> pi::error
                 )
             }),
         _ => {
-            let tools = pi::extension_tools::collect_extension_tool_wrappers(manager, json!({}))
-                .await?;
+            let tools =
+                pi::extension_tools::collect_extension_tool_wrappers(manager, json!({})).await?;
             tools
                 .iter()
                 .find(|tool| tool.name() == "archive_read")
@@ -60,9 +60,7 @@ fn context_paging_recovers_lazy_history_and_propagates_source_errors() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = pi::extensions::safe_canonicalize(temp.path());
     let entry = cwd.join("archive.mjs");
-    std::fs::write(
-        &entry,
-        r#"
+    std::fs::write(&entry, r#"
         export default function(pi) {
             const archive = ctx => ctx.sessionManager.getBranch().map(entry => entry.message.content);
             pi.registerCommand("archive", { handler: (_args, ctx) => archive(ctx) });
@@ -71,9 +69,7 @@ fn context_paging_recovers_lazy_history_and_propagates_source_errors() {
                 execute: async (_id, _input, _signal, _update, ctx) => ({ content: [], details: archive(ctx) }) });
             pi.on("context", (_event, ctx) => ({ messages: ctx.sessionManager.buildSessionProjection().messages }));
         }
-    "#,
-    )
-    .unwrap();
+    "#).unwrap();
     let spec = JsExtensionLoadSpec::from_entry_path(&entry).unwrap();
     let source = cwd.join("resume.jsonl");
     let mut seed = Session::create_with_dir(Some(cwd.clone()));
@@ -132,13 +128,13 @@ fn context_paging_recovers_lazy_history_and_propagates_source_errors() {
                         result.expect_err("history read must not succeed with a partial archive");
                     assert!(
                         error.to_string().contains("V2 rehydration failed"),
-                        "route {route}: {error}",
+                        "route {route}: {error}"
                     );
                 } else {
                     assert_eq!(
                         result.unwrap(),
                         json!(["old recoverable request", "recent selected request"]),
-                        "route {route}",
+                        "route {route}"
                     );
                     assert_eq!(std::fs::read(&source).unwrap(), source_before);
                 }

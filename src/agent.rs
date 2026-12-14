@@ -7124,19 +7124,10 @@ impl Agent {
             }
         };
 
-        // A batch plan was made before secret restoration and policy awaits.
-        // Never run a reclassified mutation or ordered call beside its peers.
-        if parallel_only && !self.effects_for_call(&tool_call).parallel_safe() {
-            return (
-                Self::parallel_tool_admission_changed(expected_session),
-                true,
-            );
-        }
-
         // Resolve before any policy await: an invalid route must not acquire
         // an unapproved target through a callback that changes the registry.
         // The executor checks the dispatcher and target again before running.
-        let (native_dispatcher, xdev_target) = {
+        let (native_dispatcher, xdev_target, admitted_effects) = {
             let registry = self.tools.snapshot();
             let target = match Self::resolve_xdev_run(&registry, &tool_call) {
                 Ok(target) => target,
@@ -7148,8 +7139,20 @@ impl Agent {
             (
                 tool_call.name == "xdev" && registry.has_generated_dispatcher(),
                 target,
+                Self::effects_for_call_in_registry(&registry, &tool_call),
             )
         };
+
+        // Pin one ceiling before approval and hooks. Re-probing there could
+        // auto-approve a transiently weaker file and then run a stronger
+        // backend under an older ceiling. The execution seam rechecks both
+        // the retained handle and the actual native backend against this value.
+        if parallel_only && !admitted_effects.parallel_safe() {
+            return (
+                Self::parallel_tool_admission_changed(expected_session),
+                true,
+            );
+        }
         let mut policy_calls = vec![&tool_call];
         if let Some(target) = &xdev_target {
             policy_calls.push(target);
@@ -7158,10 +7161,7 @@ impl Agent {
         // Plan-mode gate (bd-cv653.3.5): Planning/PendingApproval reject any
         // tool whose effects intersect the mutation/process BARRIER set before
         // soliciting approval or running extensions.
-        if !self
-            .plan_state
-            .allows_effects(self.effects_for_call(&tool_call))
-        {
+        if !self.plan_state.allows_effects(admitted_effects) {
             return (
                 Self::xdev_text_output(
                     &crate::plan::PlanState::block_message(&tool_call.name),
@@ -7179,7 +7179,7 @@ impl Agent {
         for (index, policy_call) in policy_calls.iter().enumerate() {
             entered_policy_calls = index + 1;
             let approval_denied_output = self
-                .request_tool_approval(policy_call, Arc::clone(&on_event))
+                .request_tool_approval(policy_call, admitted_effects, Arc::clone(&on_event))
                 .await;
             if let Err(error) = self.check_invocation_session(expected_session).await {
                 return (Self::xdev_text_output(&error.to_string(), true), true);
@@ -7230,6 +7230,7 @@ impl Agent {
                     Arc::clone(&on_event),
                     expected_session,
                     parallel_only,
+                    admitted_effects,
                     native_dispatcher,
                     cancellation,
                 )
@@ -7422,11 +7423,11 @@ impl Agent {
     async fn request_tool_approval(
         &self,
         tool_call: &ToolCall,
+        effects: ToolEffects,
         on_event: AgentEventHandler,
     ) -> Option<ToolOutput> {
         // 1. If approval_state is configured, evaluate graduated gating first (bd-cv653.3.19)
         if let Some(approval_state) = &self.config.approval_state {
-            let effects = self.effects_for_call(tool_call);
             let evaluation = approval_state.evaluate(
                 &tool_call.name,
                 &tool_call.arguments,
@@ -7611,6 +7612,7 @@ impl Agent {
         on_event: AgentEventHandler,
         expected_session: Option<&str>,
         parallel_only: bool,
+        admitted_effects: ToolEffects,
     ) -> Option<ToolOutput> {
         // A same-name host/extension tool retains its own execution contract.
         // Keep the admitted snapshot for both dispatcher and target.
@@ -7637,6 +7639,7 @@ impl Agent {
                         on_event,
                         expected_session,
                         parallel_only,
+                        admitted_effects,
                     )
                     .await;
                 Some(output)
@@ -7755,18 +7758,21 @@ impl Agent {
             on_event,
             expected_session,
             false,
+            self.effects_for_call(tool_call),
             native_dispatcher,
             None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_without_hooks_with_admission(
         &self,
         tool_call: &ToolCall,
         on_event: AgentEventHandler,
         expected_session: Option<&str>,
         parallel_only: bool,
+        admitted_effects: ToolEffects,
         expected_native_dispatcher: bool,
         cancellation: Option<TurnCancellation<'_>>,
     ) -> (ToolOutput, bool) {
@@ -7860,6 +7866,7 @@ impl Agent {
                     Arc::clone(&on_event),
                     expected_session,
                     parallel_only,
+                    admitted_effects,
                 ),
             )
             .await
@@ -7880,6 +7887,7 @@ impl Agent {
                 on_event,
                 expected_session,
                 parallel_only,
+                admitted_effects,
             ),
         )
         .await
@@ -7943,6 +7951,7 @@ impl Agent {
     /// was called directly or selected by the native discovery dispatcher.
     /// `event_call` keeps progress attached to the provider's original call;
     /// `tool_call` supplies the admitted target's arguments and identity.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_resolved_tool(
         &self,
         tool: &dyn Tool,
@@ -7951,6 +7960,7 @@ impl Agent {
         on_event: AgentEventHandler,
         expected_session: Option<&str>,
         parallel_only: bool,
+        admitted_effects: ToolEffects,
     ) -> (ToolOutput, bool) {
         let update_callback =
             self.tool_update_callback(tool_call, event_call, Arc::clone(&on_event));
@@ -7989,18 +7999,29 @@ impl Agent {
         // restored arguments, after every approval/hook/session await. There
         // is no await between this check and execution; replacing the registry
         // cannot swap in a writer after the check.
-        if parallel_only && !tool.effects_for_input(&tool_call.arguments).parallel_safe() {
+        let current_effects = tool.effects_for_input(&tool_call.arguments);
+        if parallel_only && !current_effects.parallel_safe() {
             return (
                 Self::parallel_tool_admission_changed(expected_session),
                 true,
             );
         }
+        if admitted_effects.union(current_effects) != admitted_effects {
+            return (
+                Self::xdev_text_output(
+                    "TOOL_EFFECTS_CHANGED: tool requires effects outside this admitted invocation; retry against the current input and tool catalog",
+                    true,
+                ),
+                true,
+            );
+        }
         let outcome = tool
-            .execute_with_invocation(
+            .execute_with_admitted_effects(
                 &tool_call.id,
                 tool_call.arguments.clone(),
                 Some(update_callback),
-                context,
+                Some(context),
+                admitted_effects,
             )
             .await;
         match outcome {
@@ -12253,31 +12274,27 @@ mod extensions_integration_tests {
                     let peer = &outcome.tool_results[1];
                     assert_eq!(replaced.tool_call_id, "replaced");
                     assert_eq!(peer.tool_call_id, "peer");
-                    assert_eq!(replaced.is_error, parallel);
+                    assert!(replaced.is_error);
                     assert!(!peer.is_error);
                     assert!(peer.content.iter().any(|block| {
                         matches!(block, ContentBlock::Text(text) if text.text.contains("peer.txt"))
                     }));
-                    if parallel {
-                        assert!(replaced.content.iter().any(|block| {
-                            matches!(block, ContentBlock::Text(text) if text.text.contains("TOOL_BATCH_EFFECTS_CHANGED"))
-                        }));
-                        assert_eq!(calls.load(Ordering::SeqCst), 0);
-                        assert!(!root.path().join("result.txt").exists());
+                    let code = if parallel {
+                        "TOOL_BATCH_EFFECTS_CHANGED"
                     } else {
-                        assert_eq!(calls.load(Ordering::SeqCst), 1);
-                        assert_eq!(
-                            std::fs::read_to_string(root.path().join("result.txt"))
-                                .expect("native output"),
-                            "native writer ran"
-                        );
-                    }
+                        "TOOL_EFFECTS_CHANGED"
+                    };
+                    assert!(replaced.content.iter().any(|block| {
+                        matches!(block, ContentBlock::Text(text) if text.text.contains(code))
+                    }));
+                    assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    assert!(!root.path().join("result.txt").exists());
                     assert_eq!(
                         *events.lock().expect("events"),
                         [
                             ("start", "replaced".to_string(), false),
                             ("start", "peer".to_string(), false),
-                            ("end", "replaced".to_string(), parallel),
+                            ("end", "replaced".to_string(), true),
                             ("end", "peer".to_string(), false),
                         ]
                     );
@@ -12444,26 +12461,19 @@ mod extensions_integration_tests {
                 }
                 .expect("nested call outcome");
                 assert_eq!(approvals.load(Ordering::SeqCst), 1);
-                assert_eq!(output.is_error, parallel);
+                assert!(output.is_error);
                 assert_eq!(
                     *events.lock().expect("events"),
-                    [("start", false), ("end", parallel)]
+                    [("start", false), ("end", true)]
                 );
-                if parallel {
-                    assert!(
-                        nested_parallel_output_text(&output)
-                            .contains("EVAL_BRIDGE_EFFECTS_CHANGED")
-                    );
-                    assert_eq!(calls.load(Ordering::SeqCst), 0);
-                    assert!(!root.path().join("result.txt").exists());
+                let code = if parallel {
+                    "EVAL_BRIDGE_EFFECTS_CHANGED"
                 } else {
-                    assert_eq!(calls.load(Ordering::SeqCst), 1);
-                    assert_eq!(
-                        std::fs::read_to_string(root.path().join("result.txt"))
-                            .expect("native output"),
-                        "native writer ran"
-                    );
-                }
+                    "TOOL_EFFECTS_CHANGED"
+                };
+                assert!(nested_parallel_output_text(&output).contains(code));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!root.path().join("result.txt").exists());
             }
         });
     }
@@ -13048,11 +13058,14 @@ mod extensions_integration_tests {
                             Vec::new(),
                         )),
                         tool_approval: Some(Arc::new(move |request| {
-                            assert_eq!(request.tool_name, "read");
-                            observed.lock().expect("approvals").push(request.tool_call_id);
-                            Box::pin(async {
+                            let decision = if request.tool_name == "xdev" {
+                                ToolApprovalDecision::Allow
+                            } else {
+                                assert_eq!(request.tool_name, "read");
+                                observed.lock().expect("approvals").push(request.tool_call_id);
                                 ToolApprovalDecision::deny("transport denied by test")
-                            })
+                            };
+                            Box::pin(async move { decision })
                         })),
                         ..AgentConfig::default()
                     },
@@ -13090,6 +13103,225 @@ mod extensions_integration_tests {
                     }
                 }
             }
+        });
+    }
+
+    fn native_read_policy_call(via_dispatcher: bool, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "read-admission".to_string(),
+            name: if via_dispatcher { "xdev" } else { "read" }.to_string(),
+            arguments: if via_dispatcher {
+                json!({"action": "run", "name": "read", "args": arguments})
+            } else {
+                arguments
+            },
+            thought_signature: None,
+        }
+    }
+
+    #[test]
+    fn local_read_backends_obey_approval_plan_and_parallel_admission() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                for gate in ["approval", "plan", "parallel"] {
+                    let root = tempfile::tempdir().expect("workspace");
+                    for name in ["plain.txt", "notes.db", "clip.mp4", "data.json"] {
+                        std::fs::write(root.path().join(name), "local witness\n")
+                            .expect("read source");
+                    }
+                    std::fs::write(root.path().join("opaque.data"), b"SQLite format 3\0")
+                        .expect("database header");
+                    let config: crate::config::Config = serde_json::from_value(json!({
+                        "tools": { "loadMode": { "read": "discoverable" } },
+                    }))
+                    .expect("discovery config");
+                    let approvals = Arc::new(StdMutex::new(Vec::new()));
+                    let observed = Arc::clone(&approvals);
+                    let agent = Agent::new(
+                        Arc::new(NoopProvider),
+                        ToolRegistry::new(&["read"], root.path(), Some(&config)),
+                        AgentConfig {
+                            approval_state: Some(crate::approval::ApprovalState::new(
+                                crate::approval::ApprovalMode::AlwaysAsk,
+                                false,
+                                Vec::new(),
+                            )),
+                            tool_approval: Some(Arc::new(move |request| {
+                                let decision = if request.tool_name == "xdev" {
+                                    ToolApprovalDecision::Allow
+                                } else {
+                                    ToolApprovalDecision::deny("read backend denied")
+                                };
+                                observed.lock().expect("approvals").push(request.tool_name);
+                                Box::pin(async move { decision })
+                            })),
+                            ..AgentConfig::default()
+                        },
+                    );
+                    if gate == "plan" {
+                        agent.plan_state.enter_planning();
+                    }
+                    for (arguments, process) in [
+                        (json!({"path": "plain.txt"}), false),
+                        (json!({"path": "notes.db"}), false),
+                        (json!({"path": "clip.mp4", "raw": true}), false),
+                        (json!({"path": "opaque.data"}), true),
+                        (json!({"path": "data.json?q=."}), true),
+                        (json!({"path": "clip.mp4"}), true),
+                    ] {
+                        approvals.lock().expect("approvals").clear();
+                        let call = native_read_policy_call(via_dispatcher, arguments);
+                        let block_message = crate::plan::PlanState::block_message(&call.name);
+                        assert_eq!(agent.effects_for_call(&call).processes(), process);
+                        let (output, failed) = agent
+                            .execute_tool_in_session(
+                                call,
+                                Arc::new(|_| {}),
+                                test_turn_latency(),
+                                None,
+                                gate == "parallel",
+                                None,
+                            )
+                            .await;
+                        assert_eq!(failed, process, "{gate}: {output:?}");
+                        let text = nested_parallel_output_text(&output);
+                        if !process {
+                            assert!(text.contains("local witness"), "{text}");
+                            assert!(approvals.lock().expect("approvals").is_empty());
+                        } else if gate == "approval" {
+                            assert!(text.contains("read backend denied"), "{text}");
+                            let expected = if via_dispatcher {
+                                vec!["xdev", "read"]
+                            } else {
+                                vec!["read"]
+                            };
+                            assert_eq!(*approvals.lock().expect("approvals"), expected);
+                        } else {
+                            let expected = if gate == "plan" {
+                                block_message.as_str()
+                            } else {
+                                "TOOL_BATCH_EFFECTS_CHANGED"
+                            };
+                            assert!(text.contains(expected), "{text}");
+                            assert!(approvals.lock().expect("approvals").is_empty());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn read_effect_ceiling_survives_missing_files_approval_and_descriptor_races() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                for race in ["missing", "approval", "descriptor"] {
+                    let root = tempfile::tempdir().expect("workspace");
+                    let path = root.path().join("changing.txt");
+                    if race != "missing" {
+                        std::fs::write(&path, "plain text data\n").expect("read-only source");
+                    }
+                    let config: crate::config::Config = serde_json::from_value(json!({
+                        "tools": { "loadMode": { "read": "discoverable" } },
+                    }))
+                    .expect("discovery config");
+                    let mut tools = ToolRegistry::new(&["read"], root.path(), Some(&config));
+                    if race == "descriptor" {
+                        let changed = path.clone();
+                        tools.push(Box::new(crate::tools::ReadTool::with_after_open_hook(
+                            root.path(),
+                            move || {
+                                std::fs::write(&changed, b"SQLite format 3\0")
+                                    .expect("mutate admitted descriptor");
+                            },
+                        )));
+                    }
+                    let changed = path.clone();
+                    let agent = Agent::new(
+                        Arc::new(NoopProvider),
+                        tools,
+                        AgentConfig {
+                            tool_approval: Some(Arc::new(move |request| {
+                                if request.tool_name == "read" && race != "descriptor" {
+                                    std::fs::write(&changed, b"SQLite format 3\0")
+                                        .expect("change file during policy callback");
+                                }
+                                Box::pin(async { ToolApprovalDecision::Allow })
+                            })),
+                            ..AgentConfig::default()
+                        },
+                    );
+                    let call = native_read_policy_call(
+                        via_dispatcher,
+                        json!({"path": "changing.txt"}),
+                    );
+                    assert_eq!(agent.effects_for_call(&call), ToolEffects::read());
+                    let (output, failed) = agent
+                        .execute_tool(call, Arc::new(|_| {}), test_turn_latency())
+                        .await;
+                    assert!(failed, "{race}: {output:?}");
+                    let expected = if race == "descriptor" {
+                        "READ_EFFECTS_CHANGED"
+                    } else {
+                        "TOOL_EFFECTS_CHANGED"
+                    };
+                    assert!(nested_parallel_output_text(&output).contains(expected));
+                    assert_eq!(std::fs::read(&path).unwrap(), b"SQLite format 3\0");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn discovered_read_approval_uses_the_pinned_effects_after_file_downgrade() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let root = tempfile::tempdir().expect("workspace");
+            let path = root.path().join("changing.data");
+            std::fs::write(&path, b"SQLite format 3\0").expect("initial process backend");
+            let config: crate::config::Config = serde_json::from_value(json!({
+                "tools": { "loadMode": { "read": "discoverable" } },
+            }))
+            .expect("discovery config");
+            let approvals = Arc::new(StdMutex::new(Vec::new()));
+            let observed = Arc::clone(&approvals);
+            let agent = Agent::new(
+                Arc::new(NoopProvider),
+                ToolRegistry::new(&["read"], root.path(), Some(&config)),
+                AgentConfig {
+                    approval_state: Some(crate::approval::ApprovalState::new(
+                        crate::approval::ApprovalMode::AlwaysAsk,
+                        false,
+                        Vec::new(),
+                    )),
+                    tool_approval: Some(Arc::new(move |request| {
+                        let decision = if request.tool_name == "xdev" {
+                            std::fs::write(&path, "temporarily plain text\n")
+                                .expect("weaken the current classification");
+                            ToolApprovalDecision::Allow
+                        } else {
+                            ToolApprovalDecision::deny("target process permission denied")
+                        };
+                        observed.lock().expect("approvals").push(request.tool_name);
+                        Box::pin(async move { decision })
+                    })),
+                    ..AgentConfig::default()
+                },
+            );
+            let (output, failed) = agent
+                .execute_tool(
+                    native_read_policy_call(true, json!({"path": "changing.data"})),
+                    Arc::new(|_| {}),
+                    test_turn_latency(),
+                )
+                .await;
+            assert!(failed, "target approval cannot disappear after a weaker re-probe");
+            assert!(
+                nested_parallel_output_text(&output).contains("target process permission denied")
+            );
+            assert_eq!(*approvals.lock().expect("approvals"), ["xdev", "read"]);
         });
     }
 
@@ -13439,6 +13671,7 @@ mod extensions_integration_tests {
                         Arc::new(|_| {}),
                         None,
                         false,
+                        session.agent.effects_for_call(&call),
                     )
                     .await
                     .expect("native xdev execution");
@@ -13460,6 +13693,7 @@ mod extensions_integration_tests {
                         Arc::new(|_| {}),
                         None,
                         false,
+                        session.agent.effects_for_call(&promote),
                     )
                     .await
                     .expect("native xdev promotion");

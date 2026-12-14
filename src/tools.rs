@@ -466,6 +466,19 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Native Read/Grep input-dependent transport/backend admission. Factory
+    /// callers classify the rebased input before granting additional effects.
+    /// Other tools retain their existing host-call capability contracts.
+    #[doc(hidden)]
+    fn native_read_admission(
+        &self,
+        _input: &serde_json::Value,
+        _cwd: Option<&str>,
+        _options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        None
+    }
+
     /// Delegate an imported factory to the admitted native implementation.
     /// Relative paths are rebased, but the tool's configured cwd and live
     /// workspace remain authoritative for access checks and root revocation.
@@ -488,6 +501,23 @@ pub trait Tool: Send + Sync {
         let input =
             rebase_builtin_factory_input(self.name(), input, cwd, configured_cwd, workspace)?;
         self.execute(tool_call_id, input, on_update).await
+    }
+
+    /// Execute a native factory under the effects granted by its host policy.
+    /// The default preserves existing factory implementations.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_from_factory_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        _admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        self.execute_from_factory(tool_call_id, input, cwd, options, on_update)
+            .await
     }
 
     /// Execute with this invocation's live auxiliary-provider privacy policy.
@@ -542,6 +572,25 @@ pub trait Tool: Send + Sync {
         } else {
             self.execute_with_auxiliary_privacy(tool_call_id, input, on_update, context.protect)
                 .await
+        }
+    }
+
+    /// Execute under one immutable effect ceiling captured before policy
+    /// awaits. Native input-dependent backends enforce it at dispatch; legacy
+    /// tools retain their existing invocation and direct-call behavior.
+    async fn execute_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        context: Option<ToolInvocationContext<'_>>,
+        _admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        if let Some(context) = context {
+            self.execute_with_invocation(tool_call_id, input, on_update, context)
+                .await
+        } else {
+            self.execute(tool_call_id, input, on_update).await
         }
     }
 
@@ -7549,6 +7598,9 @@ pub struct ReadTool {
     cwd: PathBuf,
     text_file_client: TextFileClientScope,
     job_session_scope: Option<crate::jobs::JobSessionScope>,
+    /// A policy-mediated call pins its ceiling on a private invocation clone.
+    /// Direct Tool callers retain their existing authority when this is None.
+    admitted_effects: Option<ToolEffects>,
     /// Whether to auto-resize images to fit token limits.
     auto_resize: bool,
     block_images: bool,
@@ -7567,6 +7619,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7589,6 +7642,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize,
             block_images,
@@ -7612,6 +7666,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7622,7 +7677,7 @@ impl ReadTool {
     }
 
     #[cfg(test)]
-    fn with_after_open_hook(
+    pub(crate) fn with_after_open_hook(
         cwd: &Path,
         after_open_hook: impl Fn() + Send + Sync + 'static,
     ) -> Self {
@@ -7630,6 +7685,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7660,14 +7716,118 @@ where
 }
 
 impl ReadTool {
+    fn with_admitted_effects(&self, admitted: ToolEffects) -> Self {
+        let mut tool = self.clone();
+        tool.admitted_effects = Some(self.admitted_effects.map_or(admitted, |previous| {
+            ToolEffects {
+                bits: previous.bits & admitted.bits,
+            }
+        }));
+        tool
+    }
+
+    fn require_admitted_effects(&self, required: ToolEffects) -> Result<()> {
+        if self
+            .admitted_effects
+            .is_some_and(|admitted| admitted.union(required) != admitted)
+        {
+            return Err(Error::tool(
+                "read",
+                "[READ_EFFECTS_CHANGED] Read backend requires effects outside this admitted invocation; retry the read for fresh admission",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve routing without contacting a resource or invoking a helper.
+    /// Only a scoped regular-file prefix is inspected for SQLite detection.
+    /// Execution still checks the captured ceiling: the file may change after
+    /// this probe, during approval, or after the execution descriptor opens.
+    fn invocation_effects(&self, input: &ReadInput) -> Result<ToolEffects> {
+        let read = ToolEffects::read();
+        let process = read.union(ToolEffects::process());
+        if is_interim_response_path(&input.path) {
+            return Ok(read);
+        }
+        if !input.raw
+            && let Some(query) = structured_json::parse_path(&input.path)?
+        {
+            return Ok(resource_read_effects(&query.source_path)
+                .unwrap_or(read)
+                .union(ToolEffects::process()));
+        }
+        if let Some(effects) = resource_read_effects(&input.path) {
+            return Ok(effects);
+        }
+        if input.raw {
+            return Ok(read);
+        }
+        let sqlite = structured_sqlite::parse_path(&input.path)?;
+        let source = sqlite
+            .as_ref()
+            .map_or(input.path.as_str(), |request| request.source_path.as_str());
+        if crate::archive_read::parse_path(source)?.is_some() {
+            return Ok(read);
+        }
+        if sqlite
+            .as_ref()
+            .is_some_and(structured_sqlite::QueryRequest::has_selectors)
+        {
+            return Ok(process);
+        }
+        if sqlite.is_none() {
+            let literal_exists = if input.path.contains(':') {
+                let literal = resolve_read_path(&input.path, &self.cwd);
+                enforce_read_scope(&literal, &self.cwd, &self.workspace)
+                    .is_ok_and(|path| path.is_file())
+            } else {
+                false
+            };
+            if crate::media_tools::video::parse_target(&input.path, literal_exists)?.is_some() {
+                return Ok(process);
+            }
+        }
+        let path = resolve_read_path(source, &self.cwd);
+        let Ok(path) = enforce_read_scope(&path, &self.cwd, &self.workspace) else {
+            return Ok(read);
+        };
+        let mut roots = self.workspace.snapshot_or(&self.cwd).all();
+        roots.push(Config::global_dir());
+        let Ok(file) = open_regular_file_within_roots_with(&path, &roots, || {}) else {
+            // Missing on-disk files may still be readable from an editor.
+            // Failed probes grant no process authority to a later backend.
+            return Ok(read);
+        };
+        let mut prefix = [0_u8; 16];
+        let mut length = 0;
+        while length < prefix.len() {
+            match positioned_file_read(&file, &mut prefix[length..], length as u64) {
+                Ok(0) => break,
+                Ok(count) => length += count,
+                Err(_) => return Ok(read),
+            }
+        }
+        Ok(if structured_sqlite::is_sqlite(&prefix[..length]) {
+            process
+        } else {
+            read
+        })
+    }
+
     async fn resolve_scheme_document(&self, path: &str) -> Result<crate::url_router::ResolvedDoc> {
         if !path.starts_with("agent://") {
+            self.require_admitted_effects(
+                resource_read_effects(path).unwrap_or_else(|| self.effects()),
+            )?;
             return crate::url_router::resolve(path, &self.cwd);
         }
         let owner = AgentCx::for_current_or_request();
         let hub = resolve_bound_tool_hub("read", self.job_session_scope.as_ref(), &owner).await?;
         let _hub = crate::agent_hub::enter_registry(hub);
         let _owner = owner.cx().clone().set_current_restricted();
+        self.require_admitted_effects(
+            resource_read_effects(path).unwrap_or_else(|| self.effects()),
+        )?;
         crate::url_router::resolve(path, &self.cwd)
     }
 
@@ -8050,6 +8210,64 @@ fn window_read_output(
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for ReadTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("read", options, &["autoResizeImages"])?;
+            if options
+                .get("autoResizeImages")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return Err(Error::validation(
+                    "read factory autoResizeImages must be a boolean",
+                ));
+            }
+            let input = rebase_builtin_factory_input(
+                "read",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
+    async fn execute_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        context: Option<ToolInvocationContext<'_>>,
+        admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        let tool = self.with_admitted_effects(admitted_effects);
+        if let Some(context) = context {
+            tool.execute_with_invocation(tool_call_id, input, on_update, context)
+                .await
+        } else {
+            tool.execute(tool_call_id, input, on_update).await
+        }
+    }
+
+    async fn execute_from_factory_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        self.with_admitted_effects(admitted_effects)
+            .execute_from_factory(tool_call_id, input, cwd, options, on_update)
+            .await
+    }
+
     async fn execute_from_factory(
         &self,
         tool_call_id: &str,
@@ -8130,7 +8348,8 @@ impl Tool for ReadTool {
         let Ok(input) = serde_json::from_value::<ReadInput>(input.clone()) else {
             return self.effects();
         };
-        resource_read_effects(&input.path).unwrap_or_else(ToolEffects::read)
+        self.invocation_effects(&input)
+            .unwrap_or_else(|_| self.effects())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8155,6 +8374,10 @@ impl Tool for ReadTool {
             ));
         }
 
+        if let Some(effects) = resource_read_effects(&input.path) {
+            self.require_admitted_effects(effects)?;
+        }
+
         // A reply's ignored suffix must not turn it into a structured-file
         // query before the URL router can explain that it is write-only.
         if is_interim_response_path(&input.path) {
@@ -8164,6 +8387,7 @@ impl Tool for ReadTool {
         if !input.raw
             && let Some(request) = structured_json::parse_path(&input.path)?
         {
+            self.require_admitted_effects(ToolEffects::process())?;
             return self.execute_json_query(&input, request).await;
         }
 
@@ -8271,6 +8495,7 @@ impl Tool for ReadTool {
             }
             let request = sqlite_request
                 .unwrap_or_else(|| structured_sqlite::QueryRequest::plain(input.path.clone()));
+            self.require_admitted_effects(ToolEffects::process())?;
             let mut outcome =
                 structured_sqlite::execute(request, std_file, path.clone(), sqlite_roots).await?;
             outcome.metadata["path"] = serde_json::json!(path.to_string_lossy());
@@ -8299,6 +8524,7 @@ impl Tool for ReadTool {
                     "[VIDEO_READ_OPTIONS] Video frames do not support hashline, offset, or limit; use a frame or timestamp suffix on the path",
                 ));
             }
+            self.require_admitted_effects(ToolEffects::process())?;
             return crate::media_tools::video::render_open_file(
                 std_file,
                 PathBuf::from(video.path),
@@ -15793,6 +16019,25 @@ fn rg_exit_failure(status: std::process::ExitStatus, stderr: &str) -> Option<Str
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for GrepTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("grep", options, &[])?;
+            let input = rebase_builtin_factory_input(
+                "grep",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
     fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
         self.job_session_scope = Some(scope);
     }
@@ -23795,6 +24040,116 @@ mod tests {
     // ========================================================================
     // Read Tool Tests
     // ========================================================================
+
+    #[test]
+    fn read_effects_follow_query_and_descriptor_backends_without_remote_resolution() {
+        let root = tempfile::tempdir().expect("workspace");
+        for name in ["plain.txt", "notes.db", "clip.mp4", "report.pdf"] {
+            std::fs::write(root.path().join(name), "plain text data\n").expect("text source");
+        }
+        std::fs::write(root.path().join("opaque.data"), b"SQLite format 3\0")
+            .expect("database header");
+        let tool = ReadTool::new(root.path());
+        for (path, raw, process, network) in [
+            ("plain.txt", false, false, false),
+            ("notes.db", false, false, false),
+            ("report.pdf", false, false, false),
+            ("missing.txt", false, false, false),
+            ("opaque.data", false, true, false),
+            ("opaque.data", true, false, false),
+            ("data.db:items", false, true, false),
+            ("data.json?q=.", false, true, false),
+            ("local://data.json?q=.", false, true, false),
+            ("https://example.invalid/data.json?q=.", false, true, true),
+            ("https://example.invalid/data.json?q=.", true, false, true),
+            ("bundle.zip:items.json?q=.", false, true, false),
+            ("bundle.zip:items.db:rows", false, false, false),
+            ("clip.mp4:42", false, true, false),
+            ("clip.mp4", true, false, false),
+        ] {
+            let effects = tool.effects_for_input(&serde_json::json!({"path": path, "raw": raw}));
+            assert_eq!(effects.processes(), process, "{path} raw={raw}");
+            assert_eq!(effects.networks(), network, "{path} raw={raw}");
+            assert_eq!(effects.parallel_safe(), !process, "{path} raw={raw}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("clip.mp4:42"), "literal colon file")
+                .expect("literal video-looking filename");
+            assert_eq!(
+                tool.effects_for_input(&serde_json::json!({"path": "clip.mp4:42"})),
+                ToolEffects::read()
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_read_cannot_start_a_worker_after_the_descriptor_changes() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().expect("workspace");
+            let path = root.path().join("changing.txt");
+            std::fs::write(&path, "plain text data\n").expect("read-only source");
+            let changed = path.clone();
+            let tool = ReadTool::with_after_open_hook(root.path(), move || {
+                // Mutate the same inode, after admission and after the real
+                // execution descriptor opens, before its backend is selected.
+                std::fs::write(&changed, b"SQLite format 3\0").expect("replace source bytes");
+            });
+            let input = serde_json::json!({"path": "changing.txt"});
+            let admitted = tool.effects_for_input(&input);
+            assert_eq!(admitted, ToolEffects::read());
+            let error = tool
+                .execute_with_admitted_effects("changed-backend", input, None, None, admitted)
+                .await
+                .expect_err("a descriptor changing format cannot acquire process authority");
+            assert!(error.to_string().contains("READ_EFFECTS_CHANGED"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"SQLite format 3\0");
+            assert!(
+                ReadTool::new(root.path())
+                    .effects_for_input(&serde_json::json!({"path": "changing.txt"}))
+                    .processes()
+            );
+        });
+    }
+
+    #[test]
+    fn native_read_factory_classifies_rebased_input_and_retains_its_effect_ceiling() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().expect("workspace");
+            let nested = root.path().join("nested");
+            std::fs::create_dir(&nested).expect("factory directory");
+            std::fs::write(root.path().join("data.bin"), "plain text data\n")
+                .expect("original source");
+            std::fs::write(nested.join("data.bin"), b"SQLite format 3\0")
+                .expect("rebased database");
+            let tool = ReadTool::new(root.path());
+            let input = serde_json::json!({"path": "data.bin"});
+            let options = serde_json::json!({});
+            let admitted = tool
+                .native_read_admission(&input, None, &options)
+                .expect("native read admission")
+                .expect("original classification");
+            assert_eq!(admitted, ToolEffects::read());
+            assert!(
+                tool.native_read_admission(&input, Some("nested"), &options)
+                    .expect("native factory admission")
+                    .expect("rebased classification")
+                    .processes()
+            );
+            let error = tool
+                .execute_from_factory_with_admitted_effects(
+                    "rebased-backend",
+                    input,
+                    Some("nested"),
+                    &options,
+                    None,
+                    admitted,
+                )
+                .await
+                .expect_err("factory rebasing cannot widen granted authority");
+            assert!(error.to_string().contains("READ_EFFECTS_CHANGED"), "{error}");
+        });
+    }
 
     #[test]
     fn read_video_respects_image_policy_before_decoder_dispatch() {

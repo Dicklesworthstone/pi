@@ -1157,6 +1157,10 @@ pub fn is_retryable_error(
 
     let lower = error_message.to_lowercase();
 
+    if has_upstream_error_code(&lower) {
+        return true;
+    }
+
     let re = RETRYABLE_RE.get_or_init(|| {
         regex::Regex::new(
             r"overloaded|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server error|internal error|connection.?error|connection.?refused|connection.?reset|connection.?aborted|connection.?closed|connection.?dropped|other side closed|closed before headers|closed before message|close_notify|broken pipe|unexpected eof|unexpected end of file|transient connection|fetch failed|upstream.?connect|reset before headers|terminated|retry delay",
@@ -1165,6 +1169,14 @@ pub fn is_retryable_error(
     });
 
     re.is_match(&lower)
+}
+
+/// Chat adapters preserve a structured provider code in this final marker.
+/// Morse documents `upstream_error` as a failed or unanswered provider request,
+/// including failures after HTTP 200. Match the exact marker rather than an
+/// arbitrary mention of the code in prose or a different explicit code.
+fn has_upstream_error_code(lower: &str) -> bool {
+    lower.trim_end().ends_with(" (code: upstream_error)")
 }
 
 static HTTP_STATUS_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -1400,7 +1412,10 @@ fn classify_provider_error(
         ProviderErrorKind::Authentication
     } else if lower.contains("timed out") || lower.contains("timeout") {
         ProviderErrorKind::Timeout
-    } else if lower.contains("server error") || lower.contains("internal error") {
+    } else if lower.contains("server error")
+        || lower.contains("internal error")
+        || has_upstream_error_code(lower)
+    {
         ProviderErrorKind::ServerError
     } else if lower.contains("connection")
         || lower.contains("network")
@@ -2825,6 +2840,46 @@ mod tests {
     #[test]
     fn retryable_upstream_connect() {
         assert!(is_retryable_error("upstream connect error", None, None));
+    }
+
+    #[test]
+    fn explicit_upstream_error_code_preserves_retry_and_failure_classification() {
+        for message in [
+            "The upstream model server failed. (code: upstream_error)",
+            "Provider error: morse: The upstream model server failed. (code: upstream_error)",
+        ] {
+            assert!(is_retryable_error(message, None, None), "{message}");
+            let summary = ProviderErrorSummary::from_error_text(Some("morse"), message);
+            assert_eq!(summary.provider.as_deref(), Some("morse"));
+            assert_eq!(summary.http_status, None);
+            assert_eq!(summary.kind, ProviderErrorKind::ServerError);
+            assert!(summary.retryable);
+        }
+    }
+
+    #[test]
+    fn upstream_error_code_matching_preserves_permanent_failures() {
+        for message in [
+            "Invalid API key; diagnostic mentioned upstream_error (code: invalid_api_key)",
+            "Account balance is insufficient (code: insufficient_balance)",
+            "Response blocked by content policy (code: content_filter)",
+            "upstream_error",
+            "Request failed (code: upstream_error_extra)",
+            "Request failed (code: upstream_error) additional detail",
+            "Request failed (code: upstream_error) (code: content_filter)",
+            "prompt is too long (code: upstream_error)",
+        ] {
+            assert!(!is_retryable_error(message, None, None), "{message}");
+            let summary = ProviderErrorSummary::from_error_text(Some("morse"), message);
+            assert_eq!(summary.http_status, None);
+            assert!(!summary.retryable, "{message}: {summary:?}");
+        }
+
+        assert!(!is_retryable_error(
+            "The upstream model server failed. (code: upstream_error)",
+            Some(250_000),
+            Some(200_000),
+        ));
     }
 
     #[test]

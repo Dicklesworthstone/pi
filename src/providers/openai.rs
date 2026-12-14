@@ -1224,8 +1224,9 @@ where
             match state.event_source.next().await {
                 Some(Ok(msg)) => {
                     state.transient_error_count = 0;
-                    // Final usage may follow finish_reason, so only [DONE]
-                    // seals the response and releases its source.
+                    // Final usage may follow finish_reason. [DONE] seals a
+                    // successful response; Morse's explicit error event can
+                    // terminate a failed response without that sentinel.
                     if msg.data.trim() == "[DONE]" {
                         state.finish_response();
                         continue;
@@ -1611,13 +1612,18 @@ where
         }
 
         if let Some(error) = chunk.error {
-            let message = error
-                .message
-                .as_deref()
-                .map(str::trim)
-                .filter(|message| !message.is_empty())
-                .unwrap_or("OpenAI returned an error while streaming");
-            self.record_error(message.to_string());
+            self.record_error(error.diagnostic());
+            // Morse ends a failed HTTP-200 stream with an error object and
+            // no [DONE]. Finish at that event rather than losing the actual
+            // failure to a later EOF or waiting indefinitely for more data.
+            // Usage above is observed first, and Error withholds staged tools.
+            // Other gateways may still send usage after their error frame.
+            if !response_complete
+                && canonical_provider_id(&self.partial.provider) == Some("morse")
+            {
+                self.finish_response();
+                return Ok(());
+            }
         }
 
         // A choice is an independent generated candidate, not another fragment
@@ -2738,6 +2744,26 @@ impl OpenAIUsage {
 struct OpenAIChunkError {
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    code: Option<serde_json::Value>,
+}
+
+impl OpenAIChunkError {
+    fn diagnostic(&self) -> String {
+        let message = self
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .unwrap_or("OpenAI returned an error while streaming");
+        match self.code.as_ref() {
+            Some(serde_json::Value::String(code)) if !code.trim().is_empty() => {
+                format!("{message} (code: {})", code.trim())
+            }
+            Some(serde_json::Value::Number(code)) => format!("{message} (code: {code})"),
+            _ => message.to_string(),
+        }
+    }
 }
 
 // ============================================================================
@@ -6053,6 +6079,220 @@ mod tests {
             "",
         ]
         .join("\n")
+    }
+
+    #[test]
+    fn morse_wire_error_finishes_without_done_and_withholds_staged_tools() {
+        use futures::FutureExt as _;
+
+        for (arguments, usage_on_error) in [(r#"{"path":"kept"}"#, false), ("{", true)] {
+            let usage = json!({
+                "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                "prompt_tokens_details": {"cached_tokens": 5}, "cost": 0.125
+            });
+            let mut partial = json!({"choices": [{"delta": {
+                "content": "Partial answer",
+                "tool_calls": [{"index": 0, "id": "staged", "function": {
+                    "name": "write", "arguments": arguments
+                }}]
+            }}]});
+            let mut failure = json!({"error": {
+                "message": "The upstream model server failed.",
+                "type": "upstream_error", "param": null, "code": "upstream_error"
+            }});
+            if usage_on_error {
+                failure["usage"] = usage;
+            } else {
+                partial["usage"] = usage;
+            }
+            let body = format!(
+                "data: {partial}\n\ndata: {failure}\n\ndata: {{unread invalid tail}}\n\n"
+            );
+            // Never provide EOF: the documented error event itself must end
+            // the response, release the source, and ignore any buffered tail.
+            let source = stream::iter([Ok(body.into_bytes())]).chain(stream::pending());
+            let mut output = wire_stream(
+                source,
+                "morse-model".to_string(),
+                "openai-completions".to_string(),
+                "morse".to_string(),
+                false,
+                None,
+                None,
+            );
+            let events = output
+                .by_ref()
+                .collect::<Vec<_>>()
+                .now_or_never()
+                .expect("Morse failure must not wait for EOF or [DONE]")
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .expect("the upstream failure belongs in the terminal message");
+            let Some(StreamEvent::Done { reason, message }) = events.last() else {
+                panic!("Morse error lost its terminal message: {events:?}");
+            };
+            assert_eq!(*reason, StopReason::Error);
+            assert_eq!(message.stop_reason, StopReason::Error);
+            assert_eq!(
+                message.error_message.as_deref(),
+                Some("The upstream model server failed. (code: upstream_error)")
+            );
+            let diagnostic = message.error_message.as_deref().unwrap();
+            assert!(crate::error::is_retryable_error(diagnostic, None, None));
+            let summary = crate::error::ProviderErrorSummary::from_error_text(
+                Some(&message.provider),
+                diagnostic,
+            );
+            assert_eq!(summary.http_status, None);
+            assert_eq!(summary.kind, crate::error::ProviderErrorKind::ServerError);
+            assert!(summary.retryable);
+            assert!(message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text(text) if text.text == "Partial answer")
+            }));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolCallEnd { .. }
+            )));
+            assert_eq!(message.usage.input, 7);
+            assert_eq!(message.usage.cache_read, 5);
+            assert_eq!(message.usage.output, 3);
+            assert_eq!(message.usage.total_tokens, 15);
+            assert_eq!(message.usage.cost.total, 0.125);
+            assert!(output.next().now_or_never().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn morse_stream_error_settles_terminal_usage_without_done() {
+        for billed in [0.0, 0.25] {
+            let partial = json!({"choices": [{"delta": {"content": "Partial"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 0,
+                    "total_tokens": 12, "cost": 0.5}});
+            let failure = json!({"error": {"message": "upstream failed", "code": "upstream_error"},
+                "usage": {"prompt_tokens": 12, "completion_tokens": 3,
+                    "total_tokens": 15, "cost": billed}});
+            let body = format!("data: {partial}\n\ndata: {failure}\n\n");
+            let (url, captured) = spawn_test_server(200, "text/event-stream", &body);
+            let budget = crate::cost::CostBudget::new(None, Some(1.0), 0.0).unwrap();
+            let provider = crate::provider::guard_with_cost_budget(
+                std::sync::Arc::new(
+                    OpenAIProvider::new("morse-model")
+                        .with_provider_name("morse")
+                        .with_base_url(url),
+                ),
+                budget.clone(),
+            );
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            runtime.block_on(async {
+                let context = Context::default();
+                let options = StreamOptions {
+                    api_key: Some("fixture-key".to_string()),
+                    ..Default::default()
+                };
+                let events = provider
+                    .stream(&context, &options)
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await;
+                let Some(Ok(StreamEvent::Done { reason, message })) = events.last() else {
+                    panic!("failed request lost its usage: {events:?}");
+                };
+                assert_eq!(*reason, StopReason::Error);
+                assert_eq!(message.usage.total_tokens, 15);
+                assert_eq!(message.usage.cost.total, billed);
+                assert!(message.usage.has_explicit_billing());
+                assert_eq!(budget.spent(), billed);
+                assert_eq!(budget.snapshot().pending, 0.0);
+                budget.admit().unwrap();
+            });
+            captured.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+    }
+
+    #[test]
+    fn morse_wire_success_still_requires_done_and_keeps_trailing_usage() {
+        use futures::FutureExt as _;
+
+        for has_done in [false, true] {
+            let reply = json!({"choices": [{"delta": {"content": "Whole answer"},
+                "finish_reason": "stop"}]});
+            let usage = json!({"choices": [], "usage": {
+                "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                "cost": 0.125
+            }});
+            let mut body = format!("data: {reply}\n\ndata: {usage}\n\n");
+            if has_done {
+                body.push_str("data: [DONE]\n\n");
+            }
+            let events = wire_stream(
+                stream::iter([Ok(body.into_bytes())]),
+                "morse-model".to_string(),
+                "openai-completions".to_string(),
+                "morse".to_string(),
+                false,
+                None,
+                None,
+            )
+            .collect::<Vec<_>>()
+            .now_or_never()
+            .expect("fixture is ready");
+            if has_done {
+                let Some(Ok(StreamEvent::Done { reason, message })) = events.last() else {
+                    panic!("successful Morse reply lost its completion: {events:?}");
+                };
+                assert_eq!(*reason, StopReason::Stop);
+                assert_eq!(message.usage.total_tokens, 15);
+                assert_eq!(message.usage.cost.total, 0.125);
+            } else {
+                assert!(
+                    events
+                        .last()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unexpected EOF")
+                );
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    Ok(StreamEvent::Done { .. } | StreamEvent::Error { .. })
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn compatible_wire_error_keeps_trailing_usage_after_numeric_code() {
+        use futures::FutureExt as _;
+
+        let failure = json!({"error": {"message": " ", "code": 429}});
+        let usage = json!({"choices": [], "usage": {
+            "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15, "cost": 0.125
+        }});
+        let body = format!("data: {failure}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let events = wire_stream(
+            stream::iter([Ok(body.into_bytes())]).chain(stream::pending()),
+            "compatible-model".to_string(),
+            "openai-completions".to_string(),
+            "openrouter".to_string(),
+            false,
+            None,
+            None,
+        )
+        .collect::<Vec<_>>()
+        .now_or_never()
+        .expect("the sentinel must complete the response");
+        let Some(Ok(StreamEvent::Done { reason, message })) = events.last() else {
+            panic!("compatible error lost its terminal message: {events:?}");
+        };
+        assert_eq!(*reason, StopReason::Error);
+        assert_eq!(
+            message.error_message.as_deref(),
+            Some("OpenAI returned an error while streaming (code: 429)")
+        );
+        assert_eq!(message.usage.total_tokens, 15);
+        assert_eq!(message.usage.cost.total, 0.125);
     }
 
     #[test]

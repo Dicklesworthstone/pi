@@ -2340,7 +2340,10 @@ impl OpenAiModelRow {
             .get("reasoning_effort_map")
             .filter(|value| !value.is_null())
             .unwrap_or(&self.reasoning_effort_map);
-        let effort_map = advertised_effort_map(raw_aliases, &levels);
+        let mut effort_map = advertised_effort_map(raw_aliases, &levels);
+        if canonical_provider_id(provider) == Some("morse") {
+            add_morse_effort_aliases(&levels, &mut effort_map);
+        }
         let required = self
             .metadata
             .get("reasoning_required")
@@ -2355,6 +2358,45 @@ impl OpenAiModelRow {
             effort_map,
             required,
         })
+    }
+}
+
+fn add_morse_effort_aliases(
+    levels: &[ThinkingLevel],
+    aliases: &mut Option<BTreeMap<String, ThinkingLevel>>,
+) {
+    // The parser has sorted and deduplicated this ladder. Morse rounds an
+    // unsupported effort upward, capped at the highest advertised effort.
+    // Off remains governed by the ladder and reasoning_required; aliases
+    // never enable thinking for an Off request or target an Off-only model.
+    let Some(highest) = levels
+        .last()
+        .copied()
+        .filter(|level| *level != ThinkingLevel::Off)
+    else {
+        return;
+    };
+    for requested in [
+        ThinkingLevel::Minimal,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::XHigh,
+        ThinkingLevel::Max,
+    ] {
+        if levels.contains(&requested) {
+            continue;
+        }
+        let target = levels
+            .iter()
+            .copied()
+            .find(|level| level.default_budget() >= requested.default_budget())
+            .unwrap_or(highest);
+        // Explicit advertised aliases retain authority over preset defaults.
+        aliases
+            .get_or_insert_with(BTreeMap::new)
+            .entry(requested.to_string())
+            .or_insert(target);
     }
 }
 
@@ -4479,6 +4521,183 @@ mod tests {
         )
         .expect_err("duplicate response keys must not select an attacker-controlled value");
         assert!(error.to_string().contains("duplicate field"), "{error}");
+    }
+
+    #[test]
+    fn morse_effort_aliases_round_up_without_changing_off_or_explicit_aliases() {
+        let body = r#"{"data":[
+            {"id":"sparse","type":"chat",
+             "reasoning_efforts":["max","none","high","low"],
+             "supported_reasoning_levels":["none","low","high","max"]},
+            {"id":"capped","type":"chat","reasoning_efforts":["low","high"]},
+            {"id":"complete","type":"chat",
+             "reasoning_efforts":["none","minimal","low","medium","high","xhigh","max"]},
+            {"id":"off-only","type":"chat","reasoning_efforts":["none"]},
+            {"id":"empty","type":"chat","reasoning_efforts":[]},
+            {"id":"explicit","type":"chat","reasoning_efforts":["none","low","high","max"],
+             "reasoning_effort_map":{"medium":"low"}}
+        ]}"#;
+        let parsed = parse_openai_model_catalog("morse", body).expect("Morse catalog");
+        for (id, expected) in [
+            (
+                "sparse",
+                serde_json::json!({"minimal":"low","medium":"high","xhigh":"max"}),
+            ),
+            (
+                "capped",
+                serde_json::json!({
+                    "minimal":"low","medium":"high","xhigh":"high","max":"high"
+                }),
+            ),
+            (
+                "explicit",
+                serde_json::json!({"minimal":"low","medium":"low","xhigh":"max"}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&parsed.reasoning_levels[id].effort_map)
+                    .expect("serialize aliases"),
+                expected,
+                "{id}"
+            );
+        }
+        for id in ["complete", "off-only"] {
+            assert!(parsed.reasoning_levels[id].effort_map.is_none(), "{id}");
+        }
+        assert!(!parsed.reasoning_levels.contains_key("empty"));
+        assert_eq!(
+            parsed.reasoning_levels["sparse"].levels,
+            vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::Low,
+                ThinkingLevel::High,
+                ThinkingLevel::Max,
+            ]
+        );
+        assert_eq!(parsed.reasoning_levels["sparse"].required, None);
+
+        // A compatible provider's identical ladder keeps its existing policy.
+        let generic = parse_openai_model_catalog("relay", body).expect("generic catalog");
+        assert_eq!(
+            generic.reasoning_levels["sparse"].levels,
+            parsed.reasoning_levels["sparse"].levels
+        );
+        assert!(generic.reasoning_levels["sparse"].effort_map.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One fixture covers normalization and manual overrides.
+    fn morse_effort_aliases_survive_persistence_clamping_and_manual_overrides() {
+        use crate::model::ThinkingLevel::{High, Low, Max, Medium, Minimal, Off, XHigh};
+
+        let parsed = parse_openai_model_catalog(
+            "morse",
+            r#"{"data":[
+                {"id":"switchable","type":"chat",
+                 "reasoning_efforts":["none","low","high","max"]},
+                {"id":"required","type":"chat",
+                 "reasoning_efforts":["none","low","high"],"reasoning_required":true},
+                {"id":"optional","type":"chat",
+                 "reasoning_efforts":["low","high"],"reasoning_required":false}
+            ]}"#,
+        )
+        .expect("Morse fixture catalog");
+        let mut catalog = verified_catalog("morse", parsed.models);
+        catalog.reasoning_levels = parsed.reasoning_levels;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let models_path = directory.path().join("models.json");
+        let manual = serde_json::json!({"providers":{"morse":{}}});
+        std::fs::write(&models_path, manual.to_string()).expect("write manual config");
+        let persisted_path =
+            persist_provider_model_catalog(&models_path, &catalog).expect("persist aliases");
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(persisted_path).expect("read catalog"))
+                .expect("decode catalog");
+        let saved = persisted["providers"]["morse"]["models"]
+            .as_array()
+            .expect("saved models")
+            .iter()
+            .find(|model| model["id"] == "switchable")
+            .expect("saved switchable model");
+        assert_eq!(
+            saved["reasoningEffortMap"],
+            serde_json::json!({"minimal":"low","medium":"high","xhigh":"max"})
+        );
+
+        let load = || {
+            let registry =
+                ModelRegistry::load_with_credential_resolver(Some(models_path.clone()), |_| None);
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            registry
+        };
+        let registry = load();
+        for (id, requested, selected, effort) in [
+            ("switchable", Minimal, Low, Some("low")),
+            ("switchable", Medium, High, Some("high")),
+            ("switchable", XHigh, Max, Some("max")),
+            ("switchable", High, High, Some("high")),
+            ("switchable", Off, Off, Some("none")),
+            ("required", Max, High, Some("high")),
+            ("required", Off, Low, Some("low")),
+            ("optional", Off, Off, None),
+        ] {
+            let entry = registry.find("morse", id).expect("restored Morse model");
+            let actual = entry.clamp_thinking_level(requested);
+            assert_eq!(actual, selected, "{id}: {requested:?}");
+            assert_eq!(
+                reasoning_request(&entry, actual)
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                effort,
+                "{id}: {requested:?}"
+            );
+        }
+
+        for (patch, selected, effort) in [
+            (
+                serde_json::json!({"thinkingLevelMap":{"medium":"low"}}),
+                Medium,
+                Some("low"),
+            ),
+            (
+                serde_json::json!({"thinkingLevelMap":{"medium":null}}),
+                Low,
+                Some("low"),
+            ),
+            (
+                serde_json::json!({"compat":{"reasoningEffortMap":{"medium":"low"}}}),
+                Low,
+                Some("low"),
+            ),
+            (
+                serde_json::json!({"compat":{"supportsReasoningEffort":false}}),
+                High,
+                None,
+            ),
+            (
+                serde_json::json!({"reasoning":false}),
+                Off,
+                None,
+            ),
+        ] {
+            let mut settings = manual.clone();
+            settings["providers"]["morse"]["modelOverrides"] =
+                serde_json::json!({"switchable":patch});
+            std::fs::write(&models_path, settings.to_string()).expect("write manual override");
+            let entry = load()
+                .find("morse", "switchable")
+                .expect("overridden Morse model");
+            let actual = entry.clamp_thinking_level(Medium);
+            assert_eq!(actual, selected, "{patch}");
+            assert_eq!(
+                reasoning_request(&entry, actual)
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                effort,
+                "{patch}"
+            );
+        }
     }
 
     #[test]

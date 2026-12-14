@@ -22,7 +22,7 @@ use pi::extensions::{
     ExtensionManager, ExtensionPolicy, JsExtensionLoadSpec, JsExtensionRuntimeHandle,
     resolve_conformance_extension_specs,
 };
-use pi::extensions_js::PiJsRuntimeConfig;
+use pi::extensions_js::{ModuleResolutionKind, ModuleResolutionSnapshot, PiJsRuntimeConfig};
 use pi::tools::ToolRegistry;
 use serde_json::Value;
 use sha1::Sha1;
@@ -996,6 +996,7 @@ fn hermetic_conformance_env(cwd: &Path) -> std::collections::HashMap<String, Str
     let home = home.display().to_string();
     let tmp = tmp.display().to_string();
     std::collections::HashMap::from([
+        ("PI_EXT_COMPAT_SCAN".to_string(), "0".to_string()),
         ("PI_DETERMINISTIC_CWD".to_string(), cwd),
         ("HOME".to_string(), home.clone()),
         ("USERPROFILE".to_string(), home.clone()),
@@ -1704,6 +1705,168 @@ struct ExtensionConformanceResult {
     tools_registered: usize,
     providers_registered: usize,
     duration_ms: u64,
+    module_resolution: ModuleResolutionObservation,
+}
+
+/// Dependency outcomes are separate from registration or behavior outcomes.
+/// `resolved` records a real load, not proof that every later action works.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ModuleResolutionObservation {
+    Unexecuted,
+    Resolved {
+        snapshot: ModuleResolutionSnapshot,
+    },
+    Substituted {
+        snapshot: ModuleResolutionSnapshot,
+    },
+    Failed {
+        snapshot: Option<ModuleResolutionSnapshot>,
+        diagnostic: String,
+    },
+}
+
+impl ModuleResolutionObservation {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Unexecuted => "unexecuted",
+            Self::Resolved { .. } => "resolved",
+            Self::Substituted { .. } => "substituted",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    fn qualification_error(&self) -> Option<String> {
+        match self {
+            Self::Resolved { .. } => None,
+            Self::Unexecuted => Some("Module resolution was not executed".to_string()),
+            Self::Substituted { .. } => Some(
+                "Compatibility scan substituted dependencies; proxy-assisted observations cannot count as functional support. Install the real packages and rerun the requested behavior in production mode.".to_string(),
+            ),
+            Self::Failed { diagnostic, .. } => Some(diagnostic.clone()),
+        }
+    }
+}
+
+fn observe_module_resolution(
+    runtime: &JsExtensionRuntimeHandle,
+    loaded: bool,
+) -> ModuleResolutionObservation {
+    let runtime = runtime.clone();
+    match common::run_async(async move { runtime.module_resolution_snapshot().await }) {
+        Ok(snapshot)
+            if snapshot.records.iter().any(|record| {
+                record.kind == ModuleResolutionKind::Substituted
+            }) =>
+        {
+            ModuleResolutionObservation::Substituted { snapshot }
+        }
+        Ok(snapshot) if !loaded || !snapshot.complete => ModuleResolutionObservation::Failed {
+            snapshot: Some(snapshot),
+            diagnostic: "Extension load failed or its module-resolution evidence is incomplete".to_string(),
+        },
+        Ok(snapshot) => ModuleResolutionObservation::Resolved { snapshot },
+        Err(error) => ModuleResolutionObservation::Failed {
+            snapshot: None,
+            diagnostic: format!("Module-resolution evidence unavailable: {error}"),
+        },
+    }
+}
+
+fn module_resolution_counts<'a>(
+    observations: impl IntoIterator<Item = &'a ModuleResolutionObservation>,
+) -> std::collections::BTreeMap<&'static str, usize> {
+    let mut counts = std::collections::BTreeMap::from([
+        ("resolved", 0),
+        ("substituted", 0),
+        ("failed", 0),
+        ("unexecuted", 0),
+    ]);
+    for observation in observations {
+        *counts.entry(observation.status()).or_default() += 1;
+    }
+    counts
+}
+
+/// Saved registration results must carry complete, real dependency evidence.
+fn qualify_imported_module_observation(result: &mut Value) {
+    if result.get("status").and_then(Value::as_str) != Some("pass") {
+        return;
+    }
+    let observation = &result["module_resolution"];
+    let snapshot =
+        serde_json::from_value::<ModuleResolutionSnapshot>(observation["snapshot"].clone()).ok();
+    let qualifies = observation["status"].as_str() == Some("resolved")
+        && snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.complete
+                && snapshot.records.iter().all(|record| {
+                    record.kind != ModuleResolutionKind::Substituted
+                })
+        });
+    if !qualifies {
+        let diagnostic = "Saved registration result lacks complete, unsubstituted module-resolution evidence; rerun this extension with its real dependencies";
+        let corrected = match snapshot {
+            Some(snapshot)
+                if snapshot.records.iter().any(|record| {
+                    record.kind == ModuleResolutionKind::Substituted
+                }) =>
+            {
+                ModuleResolutionObservation::Substituted { snapshot }
+            }
+            None
+                if observation.is_null()
+                    || observation["status"].as_str() == Some("unexecuted") =>
+            {
+                ModuleResolutionObservation::Unexecuted
+            }
+            snapshot => ModuleResolutionObservation::Failed {
+                snapshot,
+                diagnostic: diagnostic.to_string(),
+            },
+        };
+        result["module_resolution"] =
+            serde_json::to_value(corrected).expect("serialize corrected dependency evidence");
+        result["status"] = Value::String("fail".to_string());
+        result["failure_reason"] = Value::String(diagnostic.to_string());
+    }
+}
+
+#[test]
+fn imported_registration_pass_requires_complete_real_dependency_evidence() {
+    let mut missing = serde_json::json!({"status": "pass"});
+    qualify_imported_module_observation(&mut missing);
+    assert_eq!(missing["status"], "fail");
+    assert_eq!(missing["module_resolution"]["status"], "unexecuted");
+    for status in ["substituted", "unexecuted", "failed"] {
+        let mut row = serde_json::json!({
+            "status": "pass",
+            "module_resolution": {"status": status, "snapshot": {"records": [], "complete": true}},
+        });
+        qualify_imported_module_observation(&mut row);
+        assert_eq!(row["status"], "fail", "{status}");
+    }
+    let record = serde_json::json!({
+        "extension_id": "probe", "importer": "entry.mjs", "specifier": "dependency",
+        "kind": "substituted", "recipe": "missing_npm_dep_v1", "compatibility_scan": true,
+    });
+    let mut mislabeled = serde_json::json!({
+        "status": "pass",
+        "module_resolution": {"status": "resolved", "snapshot": {"records": [record], "complete": true}},
+    });
+    qualify_imported_module_observation(&mut mislabeled);
+    assert_eq!(mislabeled["status"], "fail");
+    assert_eq!(mislabeled["module_resolution"]["status"], "substituted");
+    for complete in [false, true] {
+        let mut row = serde_json::json!({
+            "status": "pass",
+            "module_resolution": {"status": "resolved", "snapshot": {"records": [], "complete": complete}},
+        });
+        qualify_imported_module_observation(&mut row);
+        assert_eq!(row["status"], if complete { "pass" } else { "fail" });
+    }
+    let mut failure = serde_json::json!({"status": "fail", "failure_reason": "tool failed"});
+    qualify_imported_module_observation(&mut failure);
+    assert_eq!(failure["failure_reason"], "tool failed");
 }
 
 #[derive(Debug, Default)]
@@ -1919,6 +2082,7 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
             tools_registered: 0,
             providers_registered: 0,
             duration_ms: 0,
+            module_resolution: ModuleResolutionObservation::Unexecuted,
         };
     };
 
@@ -1942,6 +2106,7 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
             tools_registered: 0,
             providers_registered: 0,
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution: ModuleResolutionObservation::Unexecuted,
         };
     }
 
@@ -1959,6 +2124,7 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             };
         }
     };
@@ -2019,15 +2185,17 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             };
         }
     };
-    manager.set_js_runtime(runtime);
+    manager.set_js_runtime(runtime.clone());
 
     let load_err = common::run_async({
         let manager = manager.clone();
         async move { manager.load_js_extensions(specs).await }
     });
+    let module_resolution = observe_module_resolution(&runtime, load_err.is_ok());
     if let Err(e) = load_err {
         return ExtensionConformanceResult {
             id: ext_id.to_string(),
@@ -2040,6 +2208,23 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
             tools_registered: 0,
             providers_registered: 0,
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
+        };
+    }
+
+    if let Some(reason) = module_resolution.qualification_error() {
+        return ExtensionConformanceResult {
+            id: ext_id.to_string(),
+            tier: entry.conformance_tier,
+            status: "fail".to_string(),
+            failure_reason: Some(reason),
+            artifact_path: None,
+            commands_registered: manager.list_commands().len(),
+            flags_registered: manager.list_flags().len(),
+            tools_registered: manager.extension_tool_defs().len(),
+            providers_registered: manager.extension_providers().len(),
+            duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
         };
     }
 
@@ -2060,6 +2245,7 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
                 tools_registered: manager.extension_tool_defs().len(),
                 providers_registered: manager.extension_providers().len(),
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution,
             };
         }
     };
@@ -2077,6 +2263,7 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
             tools_registered: observation.tools.len(),
             providers_registered: observation.providers.len(),
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
         };
     }
 
@@ -2098,6 +2285,7 @@ fn try_conformance_with_manifest(manifest: &Manifest, ext_id: &str) -> Extension
         tools_registered: observation.tools.len(),
         providers_registered: observation.providers.len(),
         duration_ms: start.elapsed().as_millis() as u64,
+        module_resolution,
     }
 }
 
@@ -2139,6 +2327,7 @@ fn conformance_full_report() {
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: 0,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             });
             continue;
         }
@@ -2194,6 +2383,8 @@ fn conformance_full_report() {
             "flags_registered": r.flags_registered,
             "tools_registered": r.tools_registered,
             "providers_registered": r.providers_registered,
+            "module_resolution": r.module_resolution,
+            "evidence_scope": "registration_only",
             "duration_ms": r.duration_ms,
             "ts": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         });
@@ -2204,6 +2395,8 @@ fn conformance_full_report() {
     // ── Write JSON summary ──
     let summary = serde_json::json!({
         "schema": "pi.ext.conformance_report.v1",
+        "evidence_scope": "registration_only",
+        "module_resolution_counts": module_resolution_counts(results.iter().map(|result| &result.module_resolution)),
         "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         "manifest_count": total,
         "tested": tested,
@@ -2510,6 +2703,7 @@ fn run_shard_parallel(
 #[derive(Debug, serde::Serialize)]
 struct ShardReport {
     schema: String,
+    evidence_scope: &'static str,
     generated_at: String,
     shard_index: usize,
     shard_total: usize,
@@ -2525,6 +2719,7 @@ struct ShardReport {
     by_tier: Vec<serde_json::Value>,
     by_failure_category: Vec<serde_json::Value>,
     failures: Vec<serde_json::Value>,
+    module_resolution_counts: std::collections::BTreeMap<&'static str, usize>,
     results: Vec<ShardedConformanceResult>,
 }
 
@@ -2626,6 +2821,8 @@ fn conformance_sharded_matrix() {
             "flags_registered": r.inner.flags_registered,
             "tools_registered": r.inner.tools_registered,
             "providers_registered": r.inner.providers_registered,
+            "module_resolution": r.inner.module_resolution,
+            "evidence_scope": "registration_only",
             "duration_ms": r.inner.duration_ms,
             "ts": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         });
@@ -2636,6 +2833,7 @@ fn conformance_sharded_matrix() {
     // ── Write JSON shard report ──
     let report = ShardReport {
         schema: "pi.ext.conformance_shard_report.v1".to_string(),
+        evidence_scope: "registration_only",
         generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         shard_index: config.shard_index,
         shard_total: config.shard_total,
@@ -2681,6 +2879,7 @@ fn conformance_sharded_matrix() {
                 })
             })
             .collect(),
+        module_resolution_counts: module_resolution_counts(results.iter().map(|result| &result.inner.module_resolution)),
         results,
     };
 
@@ -2877,7 +3076,11 @@ fn conformance_merge_shard_reports() {
         a_id.cmp(b_id)
     });
 
-    // Compute merged statistics.
+    for result in &mut all_results {
+        qualify_imported_module_observation(result);
+    }
+
+    // Compute merged statistics after rejecting stale or substituted evidence.
     let pass_count = all_results
         .iter()
         .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some("pass"))
@@ -2899,6 +3102,17 @@ fn conformance_merge_shard_reports() {
 
     let merged = serde_json::json!({
         "schema": "pi.ext.conformance_merged_report.v1",
+        "evidence_scope": "registration_only",
+        "module_resolution_counts": ["resolved", "substituted", "failed", "unexecuted"]
+            .into_iter()
+            .map(|status| (status, all_results.iter().filter(|result| {
+                result.get("module_resolution")
+                    .and_then(|evidence| evidence.get("status"))
+                    .and_then(Value::as_str)
+                    .filter(|status| matches!(*status, "resolved" | "substituted" | "failed" | "unexecuted"))
+                    .unwrap_or("unexecuted") == status
+            }).count()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
         "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         "shards_merged": shard_files.len(),
         "shard_total": shard_total,
@@ -2999,6 +3213,7 @@ fn conformance_merge_shard_reports() {
 #[derive(Debug, serde::Serialize)]
 struct FailureDossier {
     schema: String,
+    evidence_scope: &'static str,
     generated_at: String,
     extension_id: String,
     extension_tier: u32,
@@ -3009,6 +3224,7 @@ struct FailureDossier {
     /// Registration state at time of failure (if the extension loaded at all).
     #[serde(skip_serializing_if = "Option::is_none")]
     registration_snapshot: Option<serde_json::Value>,
+    module_resolution: ModuleResolutionObservation,
     /// Expected registrations from the manifest.
     expected_registrations: serde_json::Value,
     /// One-command reproduce script.
@@ -3038,6 +3254,7 @@ fn try_conformance_detailed(
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: 0,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             },
             None,
         );
@@ -3060,6 +3277,7 @@ fn try_conformance_detailed(
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             },
             None,
         );
@@ -3080,6 +3298,7 @@ fn try_conformance_detailed(
                     tools_registered: 0,
                     providers_registered: 0,
                     duration_ms: start.elapsed().as_millis() as u64,
+                    module_resolution: ModuleResolutionObservation::Unexecuted,
                 },
                 None,
             );
@@ -3123,17 +3342,19 @@ fn try_conformance_detailed(
                     tools_registered: 0,
                     providers_registered: 0,
                     duration_ms: start.elapsed().as_millis() as u64,
+                    module_resolution: ModuleResolutionObservation::Unexecuted,
                 },
                 None,
             );
         }
     };
-    manager.set_js_runtime(runtime);
+    manager.set_js_runtime(runtime.clone());
 
     let load_err = common::run_async({
         let manager = manager.clone();
         async move { manager.load_js_extensions(specs).await }
     });
+    let module_resolution = observe_module_resolution(&runtime, load_err.is_ok());
     if let Err(e) = load_err {
         return (
             ExtensionConformanceResult {
@@ -3147,8 +3368,28 @@ fn try_conformance_detailed(
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution,
             },
             None,
+        );
+    }
+
+    if let Some(reason) = module_resolution.qualification_error() {
+        return (
+            ExtensionConformanceResult {
+                id: ext_id.to_string(),
+                tier: entry.conformance_tier,
+                status: "fail".to_string(),
+                failure_reason: Some(reason),
+                artifact_path: None,
+                commands_registered: manager.list_commands().len(),
+                flags_registered: manager.list_flags().len(),
+                tools_registered: manager.extension_tool_defs().len(),
+                providers_registered: manager.extension_providers().len(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution,
+            },
+            Some(snapshot_registrations(&manager)),
         );
     }
 
@@ -3178,6 +3419,7 @@ fn try_conformance_detailed(
                     tools_registered: manager.extension_tool_defs().len(),
                     providers_registered: manager.extension_providers().len(),
                     duration_ms: start.elapsed().as_millis() as u64,
+                    module_resolution,
                 },
                 Some(snap),
             );
@@ -3199,6 +3441,7 @@ fn try_conformance_detailed(
                 tools_registered: 0,
                 providers_registered: manager.extension_providers().len(),
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution,
             },
             Some(snap),
         );
@@ -3217,6 +3460,7 @@ fn try_conformance_detailed(
                 tools_registered: manager.extension_tool_defs().len(),
                 providers_registered: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution,
             },
             Some(snap),
         );
@@ -3234,6 +3478,7 @@ fn try_conformance_detailed(
             tools_registered: manager.extension_tool_defs().len(),
             providers_registered: manager.extension_providers().len(),
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
         },
         Some(snap),
     )
@@ -3322,6 +3567,7 @@ fn conformance_failure_dossiers() {
 
                 let dossier = FailureDossier {
                     schema: "pi.ext.failure_dossier.v1".to_string(),
+                    evidence_scope: "registration_only",
                     generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     extension_id: entry.id.clone(),
                     extension_tier: entry.conformance_tier,
@@ -3333,6 +3579,7 @@ fn conformance_failure_dossiers() {
                         .unwrap_or_else(|| "unknown".to_string()),
                     duration_ms: result.duration_ms,
                     registration_snapshot: snapshot,
+                    module_resolution: result.module_resolution,
                     expected_registrations: expected,
                     reproduce_command: reproduce_cmd.clone(),
                     cargo_test_command: cargo_test_cmd,
@@ -3503,6 +3750,7 @@ fn conformance_failure_dossiers() {
 #[derive(Debug, serde::Serialize)]
 struct MustPassGateVerdict {
     schema: String,
+    evidence_scope: &'static str,
     generated_at: String,
     run_id: String,
     correlation_id: String,
@@ -3514,6 +3762,7 @@ struct MustPassGateVerdict {
     status: String, // "pass" or "fail"
     thresholds: MustPassThresholds,
     observed: MustPassObserved,
+    module_resolution_counts: serde_json::Value,
     checks: Vec<serde_json::Value>,
     blocking_failures: Vec<serde_json::Value>,
     stretch_set_summary: serde_json::Value,
@@ -4055,6 +4304,7 @@ fn conformance_must_pass_gate() {
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: 0,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             });
             continue;
         }
@@ -4085,6 +4335,7 @@ fn conformance_must_pass_gate() {
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: 0,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             });
             continue;
         }
@@ -4184,6 +4435,7 @@ fn conformance_must_pass_gate() {
     ];
 
     let verdict = MustPassGateVerdict {
+        evidence_scope: "registration_only",
         schema: "pi.ext.must_pass_gate.v1".to_string(),
         generated_at,
         run_id: run_id.clone(),
@@ -4211,6 +4463,10 @@ fn conformance_must_pass_gate() {
             stretch_failed: st_fail,
             stretch_skipped: st_skip,
         },
+        module_resolution_counts: serde_json::json!({
+            "must_pass": module_resolution_counts(mp_results.iter().map(|result| &result.module_resolution)),
+            "stretch": module_resolution_counts(stretch_results.iter().map(|result| &result.module_resolution)),
+        }),
         checks,
         blocking_failures,
         stretch_set_summary: serde_json::json!({
@@ -4240,6 +4496,8 @@ fn conformance_must_pass_gate() {
         let line = serde_json::json!({
             "schema": "pi.ext.gate_event.v1",
             "set": "must_pass",
+            "module_resolution": r.module_resolution,
+            "evidence_scope": "registration_only",
             "run_id": run_id.clone(),
             "correlation_id": correlation_id.clone(),
             "git_commit": git_commit.clone(),
@@ -4260,6 +4518,8 @@ fn conformance_must_pass_gate() {
         let line = serde_json::json!({
             "schema": "pi.ext.gate_event.v1",
             "set": "stretch",
+            "module_resolution": r.module_resolution,
+            "evidence_scope": "registration_only",
             "run_id": run_id.clone(),
             "correlation_id": correlation_id.clone(),
             "git_commit": git_commit.clone(),
@@ -4485,12 +4745,14 @@ struct CompatibilityCell {
     flags_registered: usize,
     tools_registered: usize,
     providers_registered: usize,
+    module_resolution: ModuleResolutionObservation,
 }
 
 /// Full provider compatibility matrix report.
 #[derive(Debug, serde::Serialize)]
 struct ProviderCompatReport {
     schema: String,
+    evidence_scope: &'static str,
     generated_at: String,
     provider_modes: Vec<serde_json::Value>,
     must_pass_count: usize,
@@ -4502,6 +4764,7 @@ struct ProviderCompatReport {
     cell_pass_rate_pct: f64,
     provider_failures: Vec<serde_json::Value>,
     per_mode_summary: Vec<serde_json::Value>,
+    module_resolution_counts: std::collections::BTreeMap<&'static str, usize>,
 }
 
 /// Define the provider modes for the compatibility matrix.
@@ -4582,6 +4845,7 @@ fn try_conformance_with_env(
             tools_registered: 0,
             providers_registered: 0,
             duration_ms: 0,
+            module_resolution: ModuleResolutionObservation::Unexecuted,
         };
     };
 
@@ -4601,6 +4865,7 @@ fn try_conformance_with_env(
             tools_registered: 0,
             providers_registered: 0,
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution: ModuleResolutionObservation::Unexecuted,
         };
     }
 
@@ -4618,6 +4883,7 @@ fn try_conformance_with_env(
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             };
         }
     };
@@ -4667,15 +4933,17 @@ fn try_conformance_with_env(
                 tools_registered: 0,
                 providers_registered: 0,
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution: ModuleResolutionObservation::Unexecuted,
             };
         }
     };
-    manager.set_js_runtime(runtime);
+    manager.set_js_runtime(runtime.clone());
 
     let load_err = common::run_async({
         let manager = manager.clone();
         async move { manager.load_js_extensions(specs).await }
     });
+    let module_resolution = observe_module_resolution(&runtime, load_err.is_ok());
     if let Err(e) = load_err {
         return ExtensionConformanceResult {
             id: ext_id.to_string(),
@@ -4688,6 +4956,23 @@ fn try_conformance_with_env(
             tools_registered: 0,
             providers_registered: 0,
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
+        };
+    }
+
+    if let Some(reason) = module_resolution.qualification_error() {
+        return ExtensionConformanceResult {
+            id: ext_id.to_string(),
+            tier: entry.conformance_tier,
+            status: "fail".to_string(),
+            failure_reason: Some(reason),
+            artifact_path: None,
+            commands_registered: manager.list_commands().len(),
+            flags_registered: manager.list_flags().len(),
+            tools_registered: manager.extension_tool_defs().len(),
+            providers_registered: manager.extension_providers().len(),
+            duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
         };
     }
 
@@ -4713,6 +4998,7 @@ fn try_conformance_with_env(
                 tools_registered: manager.extension_tool_defs().len(),
                 providers_registered: manager.extension_providers().len(),
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution,
             };
         }
     }
@@ -4738,6 +5024,7 @@ fn try_conformance_with_env(
                 tools_registered: manager.extension_tool_defs().len(),
                 providers_registered: manager.extension_providers().len(),
                 duration_ms: start.elapsed().as_millis() as u64,
+                module_resolution,
             };
         }
     }
@@ -4754,6 +5041,7 @@ fn try_conformance_with_env(
             tools_registered: 0,
             providers_registered: manager.extension_providers().len(),
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
         };
     }
 
@@ -4769,6 +5057,7 @@ fn try_conformance_with_env(
             tools_registered: manager.extension_tool_defs().len(),
             providers_registered: 0,
             duration_ms: start.elapsed().as_millis() as u64,
+            module_resolution,
         };
     }
 
@@ -4783,6 +5072,7 @@ fn try_conformance_with_env(
         tools_registered: manager.extension_tool_defs().len(),
         providers_registered: manager.extension_providers().len(),
         duration_ms: start.elapsed().as_millis() as u64,
+        module_resolution,
     }
 }
 
@@ -4862,6 +5152,7 @@ fn conformance_provider_compat_matrix() {
                 flags_registered: result.flags_registered,
                 tools_registered: result.tools_registered,
                 providers_registered: result.providers_registered,
+                module_resolution: result.module_resolution,
             });
         }
         eprintln!();
@@ -4897,6 +5188,7 @@ fn conformance_provider_compat_matrix() {
             };
             serde_json::json!({
                 "mode": mode.name,
+                "module_resolution_counts": module_resolution_counts(cells.iter().filter(|cell| cell.provider_mode == mode.name).map(|cell| &cell.module_resolution)),
                 "description": mode.description,
                 "tested": mt,
                 "passed": mp,
@@ -4933,6 +5225,7 @@ fn conformance_provider_compat_matrix() {
     // ── Build report ──
     let report = ProviderCompatReport {
         schema: "pi.ext.provider_compat_matrix.v1".to_string(),
+        evidence_scope: "registration_only",
         generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         provider_modes: modes
             .iter()
@@ -4955,6 +5248,7 @@ fn conformance_provider_compat_matrix() {
         cell_pass_rate_pct: cell_pass_rate,
         provider_failures,
         per_mode_summary,
+        module_resolution_counts: module_resolution_counts(cells.iter().map(|cell| &cell.module_resolution)),
     };
 
     // ── Write JSON report ──
@@ -4970,6 +5264,8 @@ fn conformance_provider_compat_matrix() {
     for c in &cells {
         let line = serde_json::json!({
             "schema": "pi.ext.provider_compat_event.v1",
+            "module_resolution": c.module_resolution,
+            "evidence_scope": "registration_only",
             "extension_id": c.extension_id,
             "tier": c.extension_tier,
             "provider_mode": c.provider_mode,

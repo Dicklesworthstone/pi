@@ -2,7 +2,7 @@
 
 This document provides a comprehensive compatibility matrix for the Pi
 extension runtime. It covers Node.js built-in module shims, Bun API surface,
-npm package stubs, and the Pi SDK -- everything an extension author needs to
+npm package resolution, scan-only placeholders, and the Pi SDK -- the interfaces an extension author needs to
 know about what works in the QuickJS-based runtime.
 
 ## Node.js Built-in Module Shims
@@ -128,12 +128,20 @@ that target the Bun runtime.
 | `Bun.connect(...)` | Unsupported | Network connections outside sandbox |
 | `Bun.listen(...)` | Unsupported | Server listeners outside sandbox |
 
-## npm Package Stubs
+## npm Packages and Scan-Only Placeholders
 
-Extensions that import npm packages get virtual module stubs. These provide
-enough API surface for extensions to load and register without errors. Some
-stubs are functional (e.g., `uuid`, `shell-quote`), while others are no-ops
-for optional features.
+Installed packages resolve within the extension's owned source roots, including
+scoped packages, exact exports, ordered import/require conditions, and legacy
+main/index entries. Missing required dependencies fail in production, including
+repair modes. No-op package placeholders are available only during explicit
+`PI_EXT_COMPAT_SCAN=1` exploration and are recorded as substitutions. They do
+not establish functional compatibility or count as passing conformance.
+
+The functional providers below keep their implemented behavior. Real installed
+packages take priority over scan-only placeholders. See the
+[package resolution contract](ext-compat.md#4-installed-npm-packages-and-compatibility-scans)
+for supported formats, refusals, retained evidence, and the distinction between
+registration checks and observed tool behavior.
 
 ### Functional Stubs
 

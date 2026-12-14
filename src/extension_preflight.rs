@@ -10,13 +10,14 @@
 // Produces a structured `PreflightReport` with per-finding severity,
 // an overall verdict (Pass / Warn / Fail), and human-readable remediation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::{CompatibilityScanner, ExtensionPolicy, PolicyDecision};
+use crate::extensions_js::{ModuleResolutionKind, ModuleResolutionSnapshot};
 
 // ============================================================================
 // Module support level
@@ -183,6 +184,10 @@ pub struct PreflightReport {
     pub risk_banner: String,
     pub findings: Vec<PreflightFinding>,
     pub summary: PreflightSummary,
+    /// Actual loader observations, when supplied after a load or tool action.
+    /// A static preflight has no execution evidence and leaves this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_resolution: Option<ModuleResolutionSnapshot>,
 }
 
 /// Compatibility confidence score (0..=100).
@@ -271,7 +276,61 @@ impl PreflightReport {
             risk_banner,
             findings,
             summary,
+            module_resolution: None,
         }
+    }
+
+    /// Retain dependency provenance in the verdict. A proxy-assisted scan is
+    /// useful exploration, but cannot qualify the extension's real behavior.
+    /// Failed lookups may belong to legitimately optional features; the caller
+    /// must separately report whether loading and the requested action worked.
+    #[must_use]
+    pub fn with_module_resolution(self, snapshot: ModuleResolutionSnapshot) -> Self {
+        let mut findings = self.findings;
+        for record in &snapshot.records {
+            let (severity, message, remediation) = match record.kind {
+                ModuleResolutionKind::Resolved => continue,
+                ModuleResolutionKind::Substituted => (
+                    FindingSeverity::Error,
+                    format!(
+                        "Module `{}` was substituted during compatibility exploration; this observation does not establish functional support",
+                        record.specifier
+                    ),
+                    "Install the real compatible dependency inside the extension source root, disable compatibility scanning, and rerun the tool or hook that uses it.",
+                ),
+                ModuleResolutionKind::Failed => (
+                    FindingSeverity::Warning,
+                    format!(
+                        "Module `{}` did not resolve ({}); any feature requiring it is unavailable",
+                        record.specifier,
+                        record.diagnostic.as_deref().unwrap_or("resolution_failed")
+                    ),
+                    "Install a compatible dependency or handle the unavailable optional feature explicitly. Verify the requested tool or hook independently.",
+                ),
+            };
+            findings.push(PreflightFinding {
+                severity,
+                category: FindingCategory::ModuleCompat,
+                message,
+                remediation: Some(remediation.to_string()),
+                file: Some(record.importer.clone()),
+                line: None,
+            });
+        }
+        if !snapshot.complete {
+            findings.push(PreflightFinding {
+                severity: FindingSeverity::Error,
+                category: FindingCategory::AnalysisInput,
+                message: "Module-resolution evidence is incomplete; full support cannot be established".to_string(),
+                remediation: Some("Retry a complete load and the requested action, and inspect any resolution-log limits or runtime errors.".to_string()),
+                file: None,
+                line: None,
+            });
+        }
+        findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
+        let mut report = Self::from_findings(self.extension_id, findings);
+        report.module_resolution = Some(snapshot);
+        report
     }
 
     /// Render a human-readable markdown report.
@@ -347,6 +406,10 @@ impl PreflightReport {
 pub fn known_module_support(specifier: &str) -> Option<ModuleSupport> {
     let normalized = specifier.strip_prefix("node:").unwrap_or(specifier);
 
+    if normalized == "@sinclair/typebox" {
+        return Some(ModuleSupport::Real);
+    }
+
     // Match on the root module name (before any slash sub-path).
     let module_root = normalized.split('/').next().unwrap_or(normalized);
 
@@ -388,7 +451,7 @@ pub fn known_module_support(specifier: &str) -> Option<ModuleSupport> {
         "dgram" | "dns" | "tls" | "cluster" => Some(ModuleSupport::ErrorThrow),
 
         // Known npm packages with real shims
-        "@sinclair/typebox" | "zod" => Some(ModuleSupport::Real),
+        "zod" => Some(ModuleSupport::Real),
 
         // Known npm packages with partial shims
         "glob" | "chokidar" => Some(ModuleSupport::Partial),
@@ -473,6 +536,59 @@ pub fn module_remediation(specifier: &str, support: ModuleSupport) -> Option<Str
 // ============================================================================
 // Preflight analyzer
 // ============================================================================
+
+fn is_external_package_specifier(specifier: &str) -> bool {
+    !specifier.is_empty()
+        && !specifier.starts_with(['.', '/', '\\', '#'])
+        && !specifier.contains(':')
+}
+
+fn package_resolution_finding(
+    specifier: &str,
+    source_path: &Path,
+    source_root: &Path,
+    location: Option<&(String, usize)>,
+) -> PreflightFinding {
+    let importer = if source_path.is_dir() {
+        location.map_or_else(
+            || source_path.to_path_buf(),
+            |(file, _)| source_root.join(file),
+        )
+    } else {
+        source_path.to_path_buf()
+    };
+    let roots = [source_root.to_path_buf()];
+    let resolution = crate::extensions_js::inspect_package_resolution(&importer, specifier, &roots);
+    let (severity, message, remediation) = match resolution {
+        Ok(Some(path)) => (
+            FindingSeverity::Info,
+            format!(
+                "Package `{specifier}` resolves to {}; its tool or hook has not been executed by this static check",
+                path.display()
+            ),
+            "Execute the requested behavior with this installed dependency to verify compatibility.",
+        ),
+        Ok(None) => (
+            FindingSeverity::Warning,
+            format!("Package `{specifier}` is not installed within the extension source root; production will refuse a required import"),
+            "Install or bundle the real dependency under the extension root, or explicitly handle the feature as optional. Repair mode does not supply working package code.",
+        ),
+        Err(error) => (
+            FindingSeverity::Warning,
+            format!("Package `{specifier}` cannot resolve: {error}"),
+            "Correct the package entry or exports declaration and keep the resolved file inside the extension source root. An export restriction cannot be bypassed with a scan proxy.",
+        ),
+    };
+    let (file, line) = location.map_or((None, None), |(file, line)| (Some(file.clone()), Some(*line)));
+    PreflightFinding {
+        severity,
+        category: FindingCategory::ModuleCompat,
+        message,
+        remediation: Some(remediation.to_string()),
+        file,
+        line,
+    }
+}
 
 /// Analyzes an extension for compatibility before loading.
 pub struct PreflightAnalyzer<'a> {
@@ -572,7 +688,7 @@ impl<'a> PreflightAnalyzer<'a> {
         let mut findings = Vec::new();
 
         // 1. Check module imports for compatibility
-        Self::check_module_findings(&ledger, &mut findings);
+        Self::check_module_findings(&ledger, path, &mut findings);
 
         // 2. Check capability requirements against policy
         self.check_capability_findings(&ledger, &mut findings);
@@ -605,7 +721,9 @@ impl<'a> PreflightAnalyzer<'a> {
 
         // Check each imported module
         for (specifier, lines) in &module_imports {
-            if let Some(support) = known_module_support(specifier) {
+            if let Some(support) = known_module_support(specifier)
+                .filter(|_| !crate::extensions_js::is_scan_only_virtual_module(specifier))
+            {
                 let severity = support.severity();
                 if severity > FindingSeverity::Info {
                     let remediation = module_remediation(specifier, support);
@@ -618,6 +736,15 @@ impl<'a> PreflightAnalyzer<'a> {
                         line: lines.first().copied(),
                     });
                 }
+            } else if is_external_package_specifier(specifier) {
+                findings.push(PreflightFinding {
+                    severity: FindingSeverity::Warning,
+                    category: FindingCategory::ModuleCompat,
+                    message: format!("Package `{specifier}` requires local resolution; source-only analysis has not checked its installation or behavior"),
+                    remediation: Some("Run preflight against the extension path, then execute the tool or hook with its real dependencies installed. Compatibility-scan proxies are not functional support.".to_string()),
+                    file: None,
+                    line: lines.first().copied(),
+                });
             }
         }
 
@@ -677,16 +804,24 @@ impl<'a> PreflightAnalyzer<'a> {
 
     fn check_module_findings(
         ledger: &crate::extensions::CompatLedger,
+        source_path: &Path,
         findings: &mut Vec<PreflightFinding>,
     ) {
-        // Collect unique module specifiers from rewrites and flagged imports
-        let mut seen_modules: BTreeMap<String, Option<(String, usize)>> = BTreeMap::new();
+        // Preserve importer locations: nested packages can resolve the same
+        // specifier to different dependency trees.
+        let mut seen_modules: BTreeSet<(String, Option<(String, usize)>)> = BTreeSet::new();
 
         // From rewrites — these are imports that have rewrite rules
         for rw in &ledger.rewrites {
-            seen_modules
-                .entry(rw.from.clone())
-                .or_insert_with(|| rw.evidence.first().map(|e| (e.file.clone(), e.line)));
+            for evidence in &rw.evidence {
+                seen_modules.insert((
+                    rw.from.clone(),
+                    Some((evidence.file.clone(), evidence.line)),
+                ));
+            }
+            if rw.evidence.is_empty() {
+                seen_modules.insert((rw.from.clone(), None));
+            }
         }
 
         // From flagged unsupported imports
@@ -694,15 +829,42 @@ impl<'a> PreflightAnalyzer<'a> {
             if fl.rule == "unsupported_import" {
                 // Extract the module specifier from the message
                 if let Some(spec) = extract_specifier_from_message(&fl.message) {
-                    seen_modules
-                        .entry(spec)
-                        .or_insert_with(|| fl.evidence.first().map(|e| (e.file.clone(), e.line)));
+                    for evidence in &fl.evidence {
+                        seen_modules.insert((
+                            spec.clone(),
+                            Some((evidence.file.clone(), evidence.line)),
+                        ));
+                    }
+                    if fl.evidence.is_empty() {
+                        seen_modules.insert((spec, None));
+                    }
                 }
             }
         }
 
+        let source_root = if source_path.is_dir() {
+            source_path.to_path_buf()
+        } else {
+            match crate::extensions::js_extension_source_root(source_path) {
+                Ok(root) => root,
+                Err(error) => {
+                    findings.push(PreflightFinding {
+                        severity: FindingSeverity::Error,
+                        category: FindingCategory::AnalysisInput,
+                        message: format!("Cannot establish the extension source root: {error}"),
+                        remediation: Some("Correct the extension package declaration and retry path-based preflight.".to_string()),
+                        file: Some(source_path.display().to_string()),
+                        line: None,
+                    });
+                    return;
+                }
+            }
+        };
+        let source_root = source_root.canonicalize().unwrap_or(source_root);
         for (specifier, loc) in &seen_modules {
-            if let Some(support) = known_module_support(specifier) {
+            if let Some(support) = known_module_support(specifier)
+                .filter(|_| !crate::extensions_js::is_scan_only_virtual_module(specifier))
+            {
                 let severity = support.severity();
                 if severity > FindingSeverity::Info {
                     let remediation = module_remediation(specifier, support);
@@ -718,6 +880,13 @@ impl<'a> PreflightAnalyzer<'a> {
                         line,
                     });
                 }
+            } else if is_external_package_specifier(specifier) {
+                findings.push(package_resolution_finding(
+                    specifier,
+                    source_path,
+                    &source_root,
+                    loc.as_ref(),
+                ));
             }
         }
     }

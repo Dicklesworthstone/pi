@@ -290,3 +290,70 @@ const x = eval("1");
     assert!(value.get("summary").is_some());
     assert!(value.get("findings").is_some());
 }
+
+#[test]
+fn path_preflight_observes_installed_packages_and_respects_exports() {
+    let directory = tempfile::tempdir().expect("extension directory");
+    fs::create_dir(directory.path().join("src")).expect("create nested entry directory");
+    fs::write(
+        directory.path().join("package.json"),
+        r#"{"name":"package-preflight","pi":{"extensions":["./src/extension.mjs"]}}"#,
+    )
+    .expect("declare ownership of nested extension entry");
+    let entry = directory.path().join("src/extension.mjs");
+    fs::write(&entry, "import probe from 'preflight-package';\n")
+        .expect("write extension import");
+    let policy = ExtensionPolicy::default();
+    let analyzer = PreflightAnalyzer::new(&policy, Some("package-preflight"));
+
+    let missing = analyzer.analyze(&entry);
+    assert_eq!(missing.verdict, PreflightVerdict::Warn);
+    assert!(missing.module_resolution.is_none(), "static analysis is not execution evidence");
+    assert!(missing.findings.iter().any(|finding| {
+        finding.message.contains("preflight-package") && finding.message.contains("not installed")
+    }));
+
+    let package = directory.path().join("node_modules/preflight-package");
+    fs::create_dir_all(&package).expect("create installed package");
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"preflight-package","main":"./forbidden.mjs","exports":{".":"./entry.mjs","./private":null}}"#,
+    )
+    .expect("write package exports");
+    fs::write(package.join("entry.mjs"), "export default () => 42;\n")
+        .expect("write real entry");
+    fs::write(package.join("forbidden.mjs"), "throw new Error('main must not win');\n")
+        .expect("write deliberately different main entry");
+
+    let installed = analyzer.analyze(&entry);
+    assert_eq!(installed.verdict, PreflightVerdict::Pass);
+    assert!(installed.module_resolution.is_none());
+    assert!(installed.findings.iter().any(|finding| {
+        finding.severity == FindingSeverity::Info
+            && finding.message.contains("entry.mjs")
+            && finding.message.contains("has not been executed")
+    }));
+
+    fs::write(&entry, "import hidden from 'preflight-package/private';\n")
+        .expect("write denied subpath import");
+    let denied = analyzer.analyze(&entry);
+    assert_eq!(denied.verdict, PreflightVerdict::Warn);
+    assert!(denied.findings.iter().any(|finding| {
+        finding.message.contains("ERR_PACKAGE_PATH_NOT_EXPORTED")
+            && finding.message.contains("preflight-package/private")
+    }));
+    assert!(!denied.findings.iter().any(|finding| finding.message.contains("resolves to")));
+}
+
+#[test]
+fn source_only_preflight_cannot_certify_external_dependency_installation() {
+    for specifier in ["uninstalled-probe", "jsdom"] {
+        let report = analyze_source(&format!("import dependency from '{specifier}';\n"));
+        assert_eq!(report.verdict, PreflightVerdict::Warn, "{specifier}");
+        assert!(report.module_resolution.is_none());
+        assert!(report.findings.iter().any(|finding| {
+            finding.message.contains(specifier)
+                && finding.message.contains("has not checked its installation or behavior")
+        }));
+    }
+}

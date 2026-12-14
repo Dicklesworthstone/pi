@@ -10,8 +10,8 @@ use crate::connectors::http::HttpConnector;
 use crate::error::{Error, Result};
 use crate::extension_events::{ToolCallEventResult, ToolResultEventResult};
 use crate::extensions_js::{
-    ExtensionRepairEvent, ExtensionToolDef, HostcallKind, HostcallRequest, PiJsRuntime,
-    PiJsRuntimeConfig, js_to_json, json_to_js,
+    ExtensionRepairEvent, ExtensionToolDef, HostcallKind, HostcallRequest, ModuleResolutionSnapshot,
+    PiJsRuntime, PiJsRuntimeConfig, js_to_json, json_to_js,
 };
 use crate::hostcall_amac::AmacBatchExecutor;
 #[cfg(test)]
@@ -11924,6 +11924,11 @@ enum JsRuntimeCommand {
         deadline: Instant,
         reply: oneshot::Sender<Vec<ExtensionRepairEvent>>,
     },
+    /// Read bounded, non-draining module-resolution evidence.
+    ModuleResolutionSnapshot {
+        deadline: Instant,
+        reply: oneshot::Sender<Result<ModuleResolutionSnapshot>>,
+    },
     /// Reset every realm and remove all shards from actor routing.
     ///
     /// The next load is always a cold transactional rebuild; no realm-local
@@ -12743,6 +12748,7 @@ impl JsExtensionRuntimeHandle {
                 }
 
                 let mut shard_set = JsRuntimeShardSet::default();
+                let mut failed_module_resolutions = ModuleResolutionSnapshot::default();
 
                 while !actor_lifecycle.is_stopped() {
                     // Commands, especially lifecycle operations, take priority
@@ -12812,6 +12818,8 @@ impl JsExtensionRuntimeHandle {
                             let fingerprint_short =
                                 short_warm_pool_fingerprint(&load_fingerprint).to_string();
                             let next_provider_stream_id = shard_set.next_provider_stream_id;
+                            let candidate_observations =
+                                Rc::new(RefCell::new(ModuleResolutionSnapshot::default()));
                             let build_result = timeout(
                                 wall_now(),
                                 Duration::from_millis(timeout_ms),
@@ -12822,9 +12830,18 @@ impl JsExtensionRuntimeHandle {
                                     &specs,
                                     origin.as_ref(),
                                     deadline,
+                                    Rc::clone(&candidate_observations),
                                 )),
                             )
                             .await;
+                            // Build guards capture observations even when the
+                            // timeout drops a partially loaded candidate. Keep
+                            // them until this candidate is actually installed;
+                            // a closed reply or expired cleanup budget can also
+                            // abandon an otherwise successful build.
+                            failed_module_resolutions =
+                                std::mem::take(&mut *candidate_observations.borrow_mut());
+                            failed_module_resolutions.complete = false;
                             let result = match build_result {
                                 Err(_) => Err(Error::extension(
                                     "JS extension runtime load expired during actor execution",
@@ -12892,6 +12909,8 @@ impl JsExtensionRuntimeHandle {
                                         shard.provider_generation = Some(provider_generation);
                                     }
                                     shard_set = candidate;
+                                    failed_module_resolutions =
+                                        ModuleResolutionSnapshot::default();
                                     tracing::info!(
                                         event = "extension_runtime.shards.reload",
                                         reload_mode = "cold_transactional",
@@ -13557,6 +13576,31 @@ impl JsExtensionRuntimeHandle {
                                 .collect();
                             let _ = reply.send(&cx, events);
                         }
+                        JsRuntimeCommand::ModuleResolutionSnapshot { deadline, reply } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            let result = (|| {
+                                js_runtime_remaining_timeout_ms(
+                                    deadline,
+                                    "module-resolution query",
+                                )?;
+                                let mut snapshot = failed_module_resolutions.clone();
+                                for shard in &shard_set.shards {
+                                    js_runtime_remaining_timeout_ms(
+                                        deadline,
+                                        "module-resolution query",
+                                    )?;
+                                    snapshot.merge(shard.runtime.module_resolution_snapshot());
+                                }
+                                js_runtime_remaining_timeout_ms(
+                                    deadline,
+                                    "module-resolution query",
+                                )?;
+                                Ok(snapshot)
+                            })();
+                            let _ = reply.send(&cx, result);
+                        }
                         JsRuntimeCommand::ResetTransientState { deadline, reply } => {
                             if reply.is_closed() {
                                 continue;
@@ -13568,6 +13612,10 @@ impl JsExtensionRuntimeHandle {
                                 continue;
                             }
                             let result = scrub_and_drop_runtime_shards(&mut shard_set, &warm_pool).await;
+                            // The reset gate drops every realm even when its
+                            // scrub report contains errors. No candidate or
+                            // active-load history belongs to the reset actor.
+                            failed_module_resolutions = ModuleResolutionSnapshot::default();
                             let _ = reply.send(&cx, result);
                         }
                         #[cfg(test)]
@@ -14265,6 +14313,54 @@ impl JsExtensionRuntimeHandle {
             return Vec::new();
         };
         reply_rx.recv(&cx).await.unwrap_or_default()
+    }
+
+    /// Read module-resolution evidence without draining it.
+    ///
+    /// Failed or interrupted candidate loads remain visible alongside active
+    /// shards until a fresh candidate is installed or the actor is reset.
+    /// Unavailable actor replies are errors, so missing evidence cannot appear
+    /// to be a complete ledger.
+    pub async fn module_resolution_snapshot(&self) -> Result<ModuleResolutionSnapshot> {
+        if self
+            .actor_lifecycle
+            .upgrade()
+            .is_none_or(|actor| actor.is_stopped())
+        {
+            return Err(Error::extension(
+                "JS extension runtime is shut down during module-resolution query",
+            ));
+        }
+        let timeout_ms = EXTENSION_QUERY_BUDGET_MS;
+        let deadline = js_runtime_request_deadline(timeout_ms);
+        let cx = cx_with_deadline(timeout_ms);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let command = JsRuntimeCommand::ModuleResolutionSnapshot {
+            deadline,
+            reply: reply_tx,
+        };
+        let fut = async move {
+            self.sender
+                .send(&cx, command)
+                .await
+                .map_err(|_| Error::extension("JS extension runtime channel closed"))?;
+            reply_rx
+                .recv(&cx)
+                .await
+                .map_err(|_| Error::extension("JS extension runtime task cancelled"))?
+        };
+
+        timeout(
+            wall_now(),
+            Duration::from_millis(timeout_ms),
+            box_send_future(fut),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::extension(format!(
+                "JS extension runtime module-resolution query timed out after {timeout_ms}ms"
+            )))
+        })
     }
 
     /// Fully reset every isolated extension realm's transient state.
@@ -15043,6 +15139,13 @@ fn js_extension_provenance(
     } else {
         JsExtensionProvenance::Directory(parent.to_path_buf())
     })
+}
+
+/// Resolve a file entry's source boundary using the same package declarations
+/// and independent-entry rules as runtime shard construction.
+pub(crate) fn js_extension_source_root(entry: &Path) -> Result<PathBuf> {
+    js_extension_provenance(entry, &mut JsPackageEntryCache::new())
+        .map(|provenance| provenance.filesystem_root())
 }
 
 #[derive(Debug)]
@@ -15875,6 +15978,22 @@ pub(crate) fn sanitize_extension_data_id(extension_id: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
+/// Keep candidate evidence alive across load errors and future cancellation.
+/// The extra runtime reference ensures its ledger is read before the realm is
+/// destroyed, regardless of which prepared or installed candidate owns it.
+struct JsModuleResolutionCaptureGuard {
+    runtime: Rc<PiJsRuntime>,
+    collected: Rc<RefCell<ModuleResolutionSnapshot>>,
+}
+
+impl Drop for JsModuleResolutionCaptureGuard {
+    fn drop(&mut self) {
+        self.collected
+            .borrow_mut()
+            .merge(self.runtime.module_resolution_snapshot());
+    }
+}
+
 async fn build_js_runtime_shards(
     warm_pool: &crate::extensions_js::WarmIsolatePool,
     policy: &ExtensionPolicy,
@@ -15882,6 +16001,7 @@ async fn build_js_runtime_shards(
     specs: &[JsExtensionLoadSpec],
     origin: Option<&SessionActionOrigin>,
     root_deadline: Instant,
+    resolution_observations: Rc<RefCell<ModuleResolutionSnapshot>>,
 ) -> Result<JsRuntimeShardSet> {
     let explicit_entry_paths = specs
         .iter()
@@ -15897,6 +16017,7 @@ async fn build_js_runtime_shards(
     let application_namespaces = collect_js_application_storage_namespaces(&grouped_specs);
 
     let mut prepared = Vec::with_capacity(shard_count);
+    let mut resolution_captures = Vec::with_capacity(shard_count);
     let mut application_roots_by_id = Vec::with_capacity(shard_count);
     let mut configuration_files_by_id = Vec::with_capacity(shard_count);
     let mut denied_application_roots = BTreeSet::new();
@@ -15938,6 +16059,11 @@ async fn build_js_runtime_shards(
             extension_id.clone(),
         )
         .await?;
+        let runtime = Rc::new(runtime);
+        resolution_captures.push(JsModuleResolutionCaptureGuard {
+            runtime: Rc::clone(&runtime),
+            collected: Rc::clone(&resolution_observations),
+        });
 
         // Resolve a namespace only in its owner's realm. A peer may have a
         // different env capability and therefore a different effective HOME;
@@ -16100,7 +16226,7 @@ async fn build_js_runtime_shards(
         candidate.shards.push(JsRuntimeShard {
             extension_id,
             tool_generation: Uuid::new_v4(),
-            runtime: Rc::new(runtime),
+            runtime,
             published_provider_specs: snapshot.providers.clone(),
             published_mcp_specs: snapshot.mcp_servers.clone(),
             published_command_specs: snapshot.slash_commands.clone(),
@@ -23900,6 +24026,7 @@ export default async function(pi) {{
                 &[spec],
                 None,
                 js_runtime_request_deadline(5_000),
+                Rc::new(RefCell::new(ModuleResolutionSnapshot::default())),
             )
             .await
             .expect("activate extension without starving native I/O");

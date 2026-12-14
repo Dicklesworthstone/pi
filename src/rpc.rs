@@ -12,9 +12,9 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::agent::{
-    AbortHandle, AgentEvent, AgentSession, InputSource, ManualCompactionProgress,
-    ProviderAdmissionGate, ProviderTransitionAuthority, QueueMode, QueuedAgentMessage,
-    SessionActionAdmissionGate, SessionEditSnapshot, await_session_preparation,
+    AbortHandle, AgentEvent, AgentSession, ExtensionCompactionReason, InputSource,
+    ManualCompactionProgress, ProviderAdmissionGate, ProviderTransitionAuthority, QueueMode,
+    QueuedAgentMessage, SessionActionAdmissionGate, SessionEditSnapshot, await_session_preparation,
 };
 use crate::agent_cx::AgentCx;
 use crate::auth::AuthStorage;
@@ -2329,6 +2329,7 @@ fn run_rpc_manual_compaction(
                 let before_compact = guard.dispatch_before_compact(
                     &prep,
                     &path_entries,
+                    ExtensionCompactionReason::Manual,
                     custom_instructions.as_deref(),
                     Some(&abort_signal),
                 );

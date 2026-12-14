@@ -1,9 +1,10 @@
 //! Unit tests for the node:crypto shim (bd-1av0.3).
 //!
 //! Tests verify that `createHash`, `createHmac`, `randomUUID`, `randomBytes`,
-//! `randomInt`, `timingSafeEqual`, `getHashes`, and the key-derivation callbacks
-//! produce output matching Node.js semantics. Crypto operations delegate to real
-//! Rust crates via hostcalls registered on the production extension runtime.
+//! `randomInt`, `timingSafeEqual`, `getHashes`, the key-derivation callbacks,
+//! and encoded Ed25519 key generation produce output matching Node.js semantics.
+//! Crypto operations delegate to real Rust crates via hostcalls registered on
+//! the production extension runtime.
 
 mod common;
 
@@ -59,7 +60,11 @@ fn load_ext(harness: &common::TestHarness, source: &str) -> ExtensionManager {
 fn crypto_ext_source(js_expr: &str) -> String {
     format!(
         r#"
-import crypto from "node:crypto";
+import crypto, {{
+  generateKeyPairSync as namedGenerateKeyPairSync,
+  getCryptoCapabilities as namedGetCryptoCapabilities,
+}} from "node:crypto";
+import {{ Buffer as NodeBuffer }} from "node:buffer";
 const {{
   createHash,
   createHmac,
@@ -76,6 +81,10 @@ const {{
   createDecipheriv,
   sign,
   verify,
+  generateKeyPairSync,
+  getCryptoCapabilities,
+  publicEncrypt,
+  privateDecrypt,
 }} = crypto;
 
 export default function activate(pi) {{
@@ -254,6 +263,14 @@ fn eval_crypto_without_hostcalls(js_expr: &str) -> String {
 
     context
         .with(|ctx| -> rquickjs::Result<String> {
+            let (_, buffer_evaluation) = rquickjs::Module::declare(
+                ctx.clone(),
+                "node:buffer",
+                pi::buffer_shim::NODE_BUFFER_JS,
+            )?
+            .eval()?;
+            buffer_evaluation.finish::<()>()?;
+
             let (module, evaluation) = rquickjs::Module::declare(
                 ctx.clone(),
                 "node:crypto",
@@ -264,10 +281,21 @@ fn eval_crypto_without_hostcalls(js_expr: &str) -> String {
 
             let namespace = module.namespace()?;
             let globals = ctx.globals();
-            for name in ["createHash", "randomBytes", "randomUUID", "randomInt"] {
+            for name in [
+                "createHash",
+                "randomBytes",
+                "randomUUID",
+                "randomInt",
+                "generateKeyPairSync",
+                "getCryptoCapabilities",
+                "publicEncrypt",
+                "privateDecrypt",
+            ] {
                 let function: rquickjs::Function<'_> = namespace.get(name)?;
                 globals.set(name, function)?;
             }
+            let default_export: rquickjs::Object<'_> = namespace.get("default")?;
+            globals.set("crypto", default_export)?;
 
             ctx.eval::<(), _>(format!(
                 "globalThis.__crypto_missing_hostcall_result = String({js_expr});"
@@ -1314,6 +1342,321 @@ fn aes_gcm_rejects_double_final_and_missing_auth_tag() {
 }
 
 #[test]
+fn crypto_capabilities_describe_actual_provider_and_are_deeply_immutable() {
+    let result = eval_crypto(
+        r#"(() => {
+        const capabilities = namedGetCryptoCapabilities();
+        const before = JSON.stringify(capabilities);
+        const deeplyFrozen = value => value === null || typeof value !== "object" || (
+            Object.isFrozen(value) && Reflect.ownKeys(value).every(key => deeplyFrozen(value[key]))
+        );
+        const keygen = capabilities.operations.generateKeyPairSync;
+        try { keygen.supported = false; } catch (_) {}
+        try { keygen.keyTypes.push("rsa"); } catch (_) {}
+        try { keygen.publicKeyEncoding.formats.push("jwk"); } catch (_) {}
+        try { keygen.privateKeyEncoding.encrypted = true; } catch (_) {}
+        try { keygen.permissions.push("exec"); } catch (_) {}
+        try { keygen.limits.publicKeyDerBytes = 0; } catch (_) {}
+        try { capabilities.operations.publicEncrypt.supported = true; } catch (_) {}
+        return JSON.stringify({
+            capabilities,
+            deeplyFrozen: deeplyFrozen(capabilities),
+            unchanged: before === JSON.stringify(capabilities),
+            sameFunction: namedGetCryptoCapabilities === getCryptoCapabilities,
+            sameObject: capabilities === getCryptoCapabilities() &&
+                capabilities === crypto.getCryptoCapabilities(),
+        });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid crypto capabilities {result:?}: {error}"));
+    for field in ["deeplyFrozen", "unchanged", "sameFunction", "sameObject"] {
+        assert_eq!(result[field], true, "{field}: {result}");
+    }
+    assert_eq!(
+        result["capabilities"],
+        serde_json::json!({
+            "schemaVersion": 1,
+            "module": "node:crypto",
+            "operations": {
+                "generateKeyPairSync": {
+                    "supported": true,
+                    "keyTypes": ["ed25519"],
+                    "publicKeyEncoding": { "type": "spki", "formats": ["pem", "der"] },
+                    "privateKeyEncoding": {
+                        "type": "pkcs8", "formats": ["pem", "der"], "encrypted": false,
+                    },
+                    "requiresExplicitEncodings": true,
+                    "keyObjects": false,
+                    "permissions": [],
+                    "limits": { "publicKeyDerBytes": 44, "privateKeyDerBytes": 48 },
+                    "code": null,
+                    "reason": null,
+                },
+                "publicEncrypt": {
+                    "supported": false,
+                    "keyTypes": [],
+                    "code": "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+                    "reason": "unsupported_operation",
+                },
+                "privateDecrypt": {
+                    "supported": false,
+                    "keyTypes": [],
+                    "code": "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+                    "reason": "unsupported_operation",
+                },
+            },
+        })
+    );
+}
+
+#[test]
+fn key_generation_rejects_unsupported_inputs_without_disclosing_them() {
+    let result = eval_crypto(
+        r#"(() => {
+        const valid = () => ({
+            publicKeyEncoding: { type: "spki", format: "pem" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        const secret = generateKeyPairSync("ed25519", valid()).privateKey;
+        const sensitive = [secret, secret.split("\n")[1]];
+        let accessorReads = 0;
+        const accessorOptions = valid();
+        Object.defineProperty(accessorOptions, "publicKeyEncoding", {
+            get() { accessorReads++; throw new Error(secret); },
+        });
+        const accessorEncoding = valid();
+        Object.defineProperty(accessorEncoding.privateKeyEncoding, "format", {
+            get() { accessorReads++; throw new Error(secret); },
+        });
+        const cases = [
+            ["rsa", "unsupported_key_type", () => generateKeyPairSync("rsa", valid())],
+            ["unknown_type", "unsupported_key_type", () => generateKeyPairSync(secret, valid())],
+            ["numeric_type", "unsupported_key_type", () => generateKeyPairSync(42, valid())],
+            ["no_options", "unsupported_options", () => generateKeyPairSync("ed25519")],
+            ["null_options", "unsupported_options", () => generateKeyPairSync("ed25519", null)],
+            ["array_options", "unsupported_options", () => generateKeyPairSync("ed25519", [])],
+            ["nonplain_options", "unsupported_options", () => generateKeyPairSync("ed25519", new Date(0))],
+            ["unknown_option", "unsupported_options", () => generateKeyPairSync("ed25519", {
+                ...valid(), passphrase: secret,
+            })],
+            ["implicit_key_object", "unsupported_options", () => generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+            })],
+            ["public_type", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), publicKeyEncoding: { type: "pkcs1", format: "pem" },
+            })],
+            ["private_type", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), privateKeyEncoding: { type: "sec1", format: "pem" },
+            })],
+            ["jwk", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), publicKeyEncoding: { type: "spki", format: "jwk" },
+            })],
+            ["missing_format", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), privateKeyEncoding: { type: "pkcs8" },
+            })],
+            ["encrypted_private_key", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), privateKeyEncoding: {
+                    type: "pkcs8", format: "pem", cipher: "aes-256-cbc", passphrase: secret,
+                },
+            })],
+            ["options_accessor", "unsupported_options", () => generateKeyPairSync("ed25519", accessorOptions)],
+            ["encoding_accessor", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", accessorEncoding)],
+        ];
+        const errors = cases.map(([name, expectedReason, invoke]) => {
+            try {
+                invoke();
+                return { name, expectedReason, threw: false };
+            } catch (error) {
+                return {
+                    name, expectedReason, threw: true,
+                    code: error.code, module: error.module,
+                    operation: error.operation, reason: error.reason,
+                    hasMessage: typeof error.message === "string" && error.message.length > 0,
+                    leaked: [String(error), String(error.stack), JSON.stringify(error)]
+                        .some(text => sensitive.some(part => text.includes(part))),
+                };
+            }
+        });
+        return JSON.stringify({ accessorReads, errors });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid key-generation failures {result:?}: {error}"));
+    assert_eq!(result["accessorReads"], 0, "{result}");
+    let errors = result["errors"].as_array().expect("key-generation errors");
+    assert_eq!(errors.len(), 16);
+    for error in errors {
+        assert_eq!(error["threw"], true, "{error}");
+        assert_eq!(error["code"], "ERR_PI_SHIM_UNSUPPORTED_OPERATION", "{error}");
+        assert_eq!(error["module"], "node:crypto", "{error}");
+        assert_eq!(error["operation"], "generateKeyPairSync", "{error}");
+        assert_eq!(error["reason"], error["expectedReason"], "{error}");
+        assert_eq!(error["hasMessage"], true, "{error}");
+        assert_eq!(error["leaked"], false, "{error}");
+    }
+}
+
+#[test]
+fn rsa_operations_refuse_without_reading_or_disclosing_key_arguments() {
+    let result = eval_crypto(
+        r#"(() => {
+        const secret = "pi-rsa-private-key-must-not-be-read";
+        let argumentReads = 0;
+        const hostile = new Proxy({}, {
+            get() { argumentReads++; throw new Error(secret); },
+            ownKeys() { argumentReads++; throw new Error(secret); },
+            getOwnPropertyDescriptor() { argumentReads++; throw new Error(secret); },
+        });
+        const errors = ["publicEncrypt", "privateDecrypt"].map(operation => {
+            try {
+                crypto[operation](hostile, hostile);
+                return { operation, threw: false };
+            } catch (error) {
+                return {
+                    operation, reportedOperation: error.operation, threw: true,
+                    code: error.code, module: error.module, reason: error.reason,
+                    hasMessage: typeof error.message === "string" && error.message.length > 0,
+                    leaked: [String(error), String(error.stack), JSON.stringify(error)]
+                        .some(text => text.includes(secret)),
+                };
+            }
+        });
+        return JSON.stringify({ argumentReads, errors });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid RSA refusal result {result:?}: {error}"));
+    assert_eq!(result["argumentReads"], 0, "{result}");
+    let errors = result["errors"].as_array().expect("RSA refusals");
+    assert_eq!(errors.len(), 2);
+    for (error, operation) in errors.iter().zip(["publicEncrypt", "privateDecrypt"]) {
+        assert_eq!(error["operation"], operation, "{error}");
+        assert_eq!(error["reportedOperation"], operation, "{error}");
+        assert_eq!(error["threw"], true, "{error}");
+        assert_eq!(error["code"], "ERR_PI_SHIM_UNSUPPORTED_OPERATION", "{error}");
+        assert_eq!(error["module"], "node:crypto", "{error}");
+        assert_eq!(error["reason"], "unsupported_operation", "{error}");
+        assert_eq!(error["hasMessage"], true, "{error}");
+        assert_eq!(error["leaked"], false, "{error}");
+    }
+}
+
+#[test]
+fn generated_ed25519_pem_and_der_pairs_round_trip_in_production_runtime() {
+    // Node v24.24.0 reference: PEM outputs are strings, DER outputs are Buffers,
+    // SPKI keys contain 44 bytes, PKCS#8 keys contain 48 bytes, and signatures
+    // contain 64 bytes. Exercise fresh pairs and negative verification controls.
+    let result = eval_crypto(
+        r#"(() => {
+        const rows = [];
+        for (const [publicFormat, privateFormat] of [
+            ["pem", "pem"], ["der", "der"], ["pem", "der"], ["der", "pem"],
+        ]) {
+            const options = {
+                publicKeyEncoding: { type: "spki", format: publicFormat },
+                privateKeyEncoding: { type: "pkcs8", format: privateFormat },
+            };
+            const pair = generateKeyPairSync("ed25519", options);
+            const other = namedGenerateKeyPairSync("ed25519", options);
+            const privateKey = privateFormat === "pem" ? pair.privateKey : {
+                key: pair.privateKey, type: "pkcs8", format: privateFormat,
+            };
+            const publicKey = publicFormat === "pem" ? pair.publicKey : {
+                key: pair.publicKey, type: "spki", format: publicFormat,
+            };
+            const wrongPublicKey = publicFormat === "pem" ? other.publicKey : {
+                key: other.publicKey, type: "spki", format: publicFormat,
+            };
+            const toDer = (value, format) => format === "der" ? value : NodeBuffer.from(
+                value.split("\n").filter(line => line && !line.startsWith("-----")).join(""),
+                "base64",
+            );
+            const data = NodeBuffer.from("pi-generated-ed25519-message");
+            const signature = sign(null, data, privateKey);
+            const modified = NodeBuffer.from(signature);
+            modified[0] ^= 1;
+            rows.push({
+                publicFormat, privateFormat,
+                publicType: typeof pair.publicKey,
+                privateType: typeof pair.privateKey,
+                publicBuffer: NodeBuffer.isBuffer(pair.publicKey),
+                privateBuffer: NodeBuffer.isBuffer(pair.privateKey),
+                publicInstance: pair.publicKey instanceof NodeBuffer,
+                privateInstance: pair.privateKey instanceof NodeBuffer,
+                publicDerLength: toDer(pair.publicKey, publicFormat).length,
+                privateDerLength: toDer(pair.privateKey, privateFormat).length,
+                publicPem: publicFormat !== "pem" || (
+                    pair.publicKey.startsWith("-----BEGIN PUBLIC KEY-----\n") &&
+                    pair.publicKey.endsWith("\n-----END PUBLIC KEY-----\n")
+                ),
+                privatePem: privateFormat !== "pem" || (
+                    pair.privateKey.startsWith("-----BEGIN PRIVATE KEY-----\n") &&
+                    pair.privateKey.endsWith("\n-----END PRIVATE KEY-----\n")
+                ),
+                signatureBytes: signature instanceof Uint8Array,
+                signatureLength: signature.length,
+                verified: verify(null, data, publicKey, signature),
+                rejectsMessage: !verify(null, NodeBuffer.from("different"), publicKey, signature),
+                rejectsSignature: !verify(null, data, publicKey, modified),
+                rejectsWrongKey: !verify(null, data, wrongPublicKey, signature),
+                distinctPublic: toDer(pair.publicKey, publicFormat).toString("hex") !==
+                    toDer(other.publicKey, publicFormat).toString("hex"),
+                distinctPrivate: toDer(pair.privateKey, privateFormat).toString("hex") !==
+                    toDer(other.privateKey, privateFormat).toString("hex"),
+            });
+        }
+        return JSON.stringify(rows);
+    })()"#,
+    );
+    let rows: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid generated-key result {result:?}: {error}"));
+    let rows = rows.as_array().expect("generated-key results");
+    assert_eq!(rows.len(), 4);
+    for (row, (public_format, private_format)) in rows.iter().zip([
+        ("pem", "pem"),
+        ("der", "der"),
+        ("pem", "der"),
+        ("der", "pem"),
+    ]) {
+        assert_eq!(row["publicFormat"], public_format, "{row}");
+        assert_eq!(row["privateFormat"], private_format, "{row}");
+        let public_der = public_format == "der";
+        let private_der = private_format == "der";
+        assert_eq!(
+            row["publicType"],
+            if public_der { "object" } else { "string" },
+            "{row}"
+        );
+        assert_eq!(
+            row["privateType"],
+            if private_der { "object" } else { "string" },
+            "{row}"
+        );
+        assert_eq!(row["publicBuffer"], public_der, "{row}");
+        assert_eq!(row["privateBuffer"], private_der, "{row}");
+        assert_eq!(row["publicInstance"], public_der, "{row}");
+        assert_eq!(row["privateInstance"], private_der, "{row}");
+        assert_eq!(row["publicDerLength"], 44, "{row}");
+        assert_eq!(row["privateDerLength"], 48, "{row}");
+        assert_eq!(row["signatureLength"], 64, "{row}");
+        for field in [
+            "publicPem",
+            "privatePem",
+            "signatureBytes",
+            "verified",
+            "rejectsMessage",
+            "rejectsSignature",
+            "rejectsWrongKey",
+            "distinctPublic",
+            "distinctPrivate",
+        ] {
+            assert_eq!(row[field], true, "{field}: {row}");
+        }
+    }
+}
+
+#[test]
 fn sign_ed25519_pkcs8_matches_node_vector() {
     let result = eval_crypto(
         r#"(() => {
@@ -1393,6 +1736,7 @@ fn native_crypto_bridges_cannot_be_replaced_by_extension_code() {
         const names = [
           "__pi_crypto_aes_gcm_decrypt_native",
           "__pi_crypto_aes_gcm_encrypt_native",
+          "__pi_crypto_ed25519_generate_keypair_native",
           "__pi_crypto_ed25519_sign_native",
           "__pi_crypto_ed25519_verify_native",
           "__pi_crypto_hash_native",
@@ -1429,6 +1773,65 @@ fn native_crypto_bridges_cannot_be_replaced_by_extension_code() {
     assert_eq!(
         result, "true:true:true:true:true",
         "native crypto bridges must remain immutable and operational"
+    );
+}
+
+#[test]
+fn absent_key_generation_provider_is_reported_without_simulating_hostcalls() {
+    let result = eval_crypto_without_hostcalls(
+        r#"(() => {
+        const capabilities = getCryptoCapabilities();
+        const keygen = capabilities.operations.generateKeyPairSync;
+        const deeplyFrozen = value => value === null || typeof value !== "object" || (
+            Object.isFrozen(value) && Reflect.ownKeys(value).every(key => deeplyFrozen(value[key]))
+        );
+        let failure;
+        try {
+            generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+                privateKeyEncoding: { type: "pkcs8", format: "pem" },
+            });
+            failure = { threw: false };
+        } catch (error) {
+            failure = {
+                threw: true, code: error.code, module: error.module,
+                operation: error.operation, reason: error.reason,
+            };
+        }
+        return JSON.stringify({
+            keygen,
+            rsaSupported: capabilities.operations.publicEncrypt.supported ||
+                capabilities.operations.privateDecrypt.supported,
+            callableExport: typeof generateKeyPairSync === "function",
+            sameFunction: generateKeyPairSync === crypto.generateKeyPairSync,
+            sameObject: capabilities === crypto.getCryptoCapabilities(),
+            deeplyFrozen: deeplyFrozen(capabilities),
+            failure,
+        });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid absent-provider result {result:?}: {error}"));
+    assert_eq!(result["keygen"]["supported"], false, "{result}");
+    assert_eq!(result["keygen"]["keyTypes"], serde_json::json!([]), "{result}");
+    assert_eq!(
+        result["keygen"]["code"], "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+        "{result}"
+    );
+    assert_eq!(result["keygen"]["reason"], "provider_unavailable", "{result}");
+    assert_eq!(result["rsaSupported"], false, "{result}");
+    for field in ["callableExport", "sameFunction", "sameObject", "deeplyFrozen"] {
+        assert_eq!(result[field], true, "{field}: {result}");
+    }
+    assert_eq!(
+        result["failure"],
+        serde_json::json!({
+            "threw": true,
+            "code": "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+            "module": "node:crypto",
+            "operation": "generateKeyPairSync",
+            "reason": "provider_unavailable",
+        })
     );
 }
 

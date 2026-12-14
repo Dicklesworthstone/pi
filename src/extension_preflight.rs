@@ -422,7 +422,7 @@ pub fn module_remediation(specifier: &str, support: ModuleSupport) -> Option<Str
             "fs/promises has partial coverage. Use synchronous fs APIs (existsSync, readFileSync, writeFileSync) for best compatibility.".to_string()
         ),
         ("crypto", ModuleSupport::Partial) => Some(
-            "Only createHash, randomBytes, and randomUUID are available. For other crypto ops, consider using the Web Crypto API.".to_string()
+            "Use getCryptoCapabilities() to check the installed provider and admitted key-generation options. Hashes, HMAC, random bytes, bounded PBKDF2/scrypt, AES-GCM and Ed25519 signing/verification are implemented. Ed25519 key generation requires explicit SPKI public and PKCS8 private PEM/DER encodings; KeyObject and encrypted-private-key outputs are unavailable. RSA publicEncrypt/privateDecrypt are unsupported and must not be counted as working APIs merely because their exports exist.".to_string()
         ),
         ("readline", ModuleSupport::Partial | ModuleSupport::Stub) => Some(
             "Readline uses pi.ui('input') when UI is available; otherwise prompts return empty strings. readline/promises mirrors this behavior.".to_string()

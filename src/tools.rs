@@ -7519,6 +7519,31 @@ struct ReadInput {
     rendered: bool,
 }
 
+/// Resource transports have the same effects whether their result is read
+/// directly or searched by grep. Decide from the route before resolving it:
+/// admission must not contact a remote host or launch its backend first.
+fn resource_read_effects(path: &str) -> Option<ToolEffects> {
+    if is_interim_response_path(path) {
+        // This route is write-only and fails before any resolver runs.
+        return Some(ToolEffects::read());
+    }
+    if !crate::url_router::has_scheme(path) {
+        return None;
+    }
+    let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
+    let transport = match scheme {
+        "http" | "https" => ToolEffects::network(),
+        "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
+        "conflict" => ToolEffects::process(),
+        "agent" if crate::agent_hub::ipc::inherited_channel_present() => {
+            ToolEffects::network()
+        }
+        "agent" | "skill" | "prompt" | "local" => ToolEffects::read(),
+        _ => ToolEffects::process().union(ToolEffects::network()),
+    };
+    Some(ToolEffects::read().union(transport))
+}
+
 #[derive(Clone)]
 pub struct ReadTool {
     cwd: PathBuf,
@@ -8097,6 +8122,15 @@ impl Tool for ReadTool {
 
     fn effects(&self) -> ToolEffects {
         ToolEffects::read()
+            .union(ToolEffects::network())
+            .union(ToolEffects::process())
+    }
+
+    fn effects_for_input(&self, input: &serde_json::Value) -> ToolEffects {
+        let Ok(input) = serde_json::from_value::<ReadInput>(input.clone()) else {
+            return self.effects();
+        };
+        resource_read_effects(&input.path).unwrap_or_else(ToolEffects::read)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -15842,18 +15876,7 @@ impl Tool for GrepTool {
         paths
             .into_iter()
             .fold(ToolEffects::read(), |effects, path| {
-                let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
-                let resource_effects = match scheme {
-                    "http" | "https" => ToolEffects::network(),
-                    "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
-                    "conflict" => ToolEffects::process(),
-                    "agent" if crate::agent_hub::ipc::inherited_channel_present() => {
-                        ToolEffects::network()
-                    }
-                    "agent" | "skill" | "prompt" | "local" => ToolEffects::read(),
-                    _ => self.effects(),
-                };
-                effects.union(resource_effects)
+                effects.union(resource_read_effects(path).unwrap_or_else(|| self.effects()))
             })
     }
 

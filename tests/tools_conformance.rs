@@ -51,6 +51,93 @@ impl Drop for UnixModeGuard {
 mod read_tool {
     use super::*;
 
+    #[test]
+    fn resource_reads_use_transport_effects_for_approval_and_planning() {
+        use pi::approval::{ApprovalMode, ApprovalState};
+
+        let directory = tempfile::tempdir().expect("read workspace");
+        let read = pi::tools::ReadTool::new(directory.path());
+        let grep = pi::tools::GrepTool::new(directory.path());
+        let plan = pi::plan::PlanState::default();
+        plan.enter_planning();
+        for (path, network, process) in [
+            ("https://example.com/document", true, false),
+            ("http://example.com/document:raw", true, false),
+            ("pr://owner/repo/12/diff", true, true),
+            ("issue://owner/repo/12", true, true),
+            ("ssh://host/var/log/app", true, true),
+            ("conflict://*", false, true),
+        ] {
+            for raw in [false, true] {
+                let input = serde_json::json!({"path": path, "raw": raw});
+                let effects = read.effects_for_input(&input);
+                assert!(effects.reads(), "{path}");
+                assert_eq!(effects.networks(), network, "{path}");
+                assert_eq!(effects.processes(), process, "{path}");
+                assert_eq!(effects.parallel_safe(), !process, "{path}");
+                assert_eq!(plan.allows_effects(effects), !process, "{path}");
+                assert_eq!(
+                    effects,
+                    grep.effects_for_input(&serde_json::json!({
+                        "path": path, "pattern": "needle"
+                    })),
+                    "read and grep must admit the same resource transport"
+                );
+                for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Write] {
+                    let approval = ApprovalState::new(mode, false, Vec::new());
+                    assert!(
+                        approval
+                            .evaluate("read", &input, effects, None, None)
+                            .requires_approval(),
+                        "{mode:?} must not mistake {path} for a local file read"
+                    );
+                }
+                let yolo = ApprovalState::new(ApprovalMode::Yolo, false, Vec::new());
+                assert!(
+                    yolo.evaluate("read", &input, effects, None, None)
+                        .is_auto_approved()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_read_routes_keep_pure_read_admission_and_bad_inputs_are_conservative() {
+        use pi::approval::{ApprovalMode, ApprovalState};
+
+        let directory = tempfile::tempdir().expect("read workspace");
+        let read = pi::tools::ReadTool::new(directory.path());
+        let approval = ApprovalState::new(ApprovalMode::AlwaysAsk, false, Vec::new());
+        for path in [
+            "src/main.rs",
+            "C:\\project\\main.rs",
+            "local://notes",
+            "skill://rust/SKILL.md",
+            "prompt://review",
+            "out://progress",
+        ] {
+            let input = serde_json::json!({"path": path});
+            let effects = read.effects_for_input(&input);
+            assert_eq!(effects, pi::tools::ToolEffects::read(), "{path}");
+            assert!(
+                approval
+                    .evaluate("read", &input, effects, None, None)
+                    .is_auto_approved()
+            );
+        }
+        for input in [
+            serde_json::json!({}),
+            serde_json::json!({"path": 7}),
+            serde_json::json!({"path": "src/main.rs", "raw": "true"}),
+            serde_json::json!({"path": "missing://document"}),
+        ] {
+            let effects = read.effects_for_input(&input);
+            assert!(effects.networks() && effects.processes(), "{input}");
+            assert!(!effects.parallel_safe(), "{input}");
+        }
+        assert!(read.effects().networks() && read.effects().processes());
+    }
+
     // Captured from stock SQLite 3.53.1, not synthesized by the reader's WAL
     // checksum implementation. The second row exists only in the WAL.
     #[cfg(all(unix, not(target_os = "openbsd")))]

@@ -13013,6 +13013,87 @@ mod extensions_integration_tests {
     }
 
     #[test]
+    fn direct_and_discovered_resource_reads_cannot_bypass_transport_approval() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                let root = tempfile::tempdir().expect("workspace");
+                std::fs::write(root.path().join("local.txt"), "local witness")
+                    .expect("local fixture");
+                let config: crate::config::Config = serde_json::from_value(json!({
+                    "tools": { "loadMode": { "read": "discoverable" } },
+                }))
+                .expect("discovery config");
+                let tools = ToolRegistry::with_builtin_tool_policy(
+                    &["read"],
+                    root.path(),
+                    Some(&config),
+                    None,
+                    None,
+                    false,
+                    None,
+                    false,
+                );
+                assert!(tools.is_discoverable("read"));
+                assert!(tools.has_generated_dispatcher());
+                let approvals = Arc::new(StdMutex::new(Vec::new()));
+                let observed = Arc::clone(&approvals);
+                let agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    tools,
+                    AgentConfig {
+                        approval_state: Some(crate::approval::ApprovalState::new(
+                            crate::approval::ApprovalMode::AlwaysAsk,
+                            false,
+                            Vec::new(),
+                        )),
+                        tool_approval: Some(Arc::new(move |request| {
+                            assert_eq!(request.tool_name, "read");
+                            observed.lock().expect("approvals").push(request.tool_call_id);
+                            Box::pin(async {
+                                ToolApprovalDecision::deny("transport denied by test")
+                            })
+                        })),
+                        ..AgentConfig::default()
+                    },
+                );
+                for (path, denied) in [
+                    ("local.txt", false),
+                    ("https://127.0.0.1:9/document", true),
+                    ("ssh://-invalid/file", true),
+                    ("conflict://*", true),
+                ] {
+                    approvals.lock().expect("approvals").clear();
+                    let arguments = json!({ "path": path });
+                    let call = ToolCall {
+                        id: format!("read-{via_dispatcher}-{path}"),
+                        name: if via_dispatcher { "xdev" } else { "read" }.to_string(),
+                        arguments: if via_dispatcher {
+                            json!({ "action": "run", "name": "read", "args": arguments })
+                        } else {
+                            arguments
+                        },
+                        thought_signature: None,
+                    };
+                    let call_id = call.id.clone();
+                    let (output, error) = agent
+                        .execute_tool(call, Arc::new(|_| {}), test_turn_latency())
+                        .await;
+                    assert_eq!(error, denied, "{path}: {output:?}");
+                    let text = nested_parallel_output_text(&output);
+                    if denied {
+                        assert!(text.contains("transport denied by test"), "{text}");
+                        assert_eq!(*approvals.lock().expect("approvals"), vec![call_id]);
+                    } else {
+                        assert!(text.contains("local witness"), "{text}");
+                        assert!(approvals.lock().expect("approvals").is_empty());
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn native_discovery_queries_keep_read_only_parallel_admission() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {

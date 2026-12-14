@@ -12545,10 +12545,54 @@ pub struct JsExtensionRuntimeHandle {
     /// with the manager-side static-registration fallback so every
     /// conformance-only behavior observes the same per-runtime decision.
     compat_scan_mode: bool,
-    /// Receives `()` when the runtime thread exits its event loop.
-    /// Wrapped in `Arc<Mutex<Option<_>>>` so only the first `shutdown()`
-    /// caller actually awaits the signal.
-    exit_signal: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    /// Every shutdown caller observes the same confirmed actor exit. The
+    /// receiver stays owned by the handle when a waiter times out or drops.
+    exit_signal: Arc<JsRuntimeExitSignal>,
+}
+
+struct JsRuntimeExitSignal {
+    receiver: futures::lock::Mutex<oneshot::Receiver<()>>,
+    confirmed: AtomicBool,
+}
+
+impl JsRuntimeExitSignal {
+    fn new(receiver: oneshot::Receiver<()>) -> Arc<Self> {
+        Arc::new(Self {
+            receiver: futures::lock::Mutex::new(receiver),
+            confirmed: AtomicBool::new(false),
+        })
+    }
+
+    async fn wait(&self) -> bool {
+        if self.confirmed.load(StdOrdering::Acquire) {
+            return true;
+        }
+        // Borrow the retained receiver in place. Dropping this wait releases
+        // the mutex without losing the receipt; another caller can retry.
+        let mut receiver = self.receiver.lock().await;
+        if self.confirmed.load(StdOrdering::Acquire) {
+            return true;
+        }
+        let cx = Cx::for_request();
+        let confirmed = match receiver.recv(&cx).await {
+            Ok(()) => true,
+            Err(oneshot::RecvError::Cancelled) => false,
+            Err(error) => {
+                // The sender belongs to the actor. Its destruction also
+                // confirms exit, unlike cancellation of this receiver.
+                tracing::warn!(
+                    event = "extension_runtime.shutdown_exit_signal_dropped",
+                    %error,
+                    "JS extension runtime exit signal channel closed before ack"
+                );
+                true
+            }
+        };
+        if confirmed {
+            self.confirmed.store(true, StdOrdering::Release);
+        }
+        confirmed
+    }
 }
 
 impl Clone for JsExtensionRuntimeHandle {
@@ -13655,7 +13699,7 @@ impl JsExtensionRuntimeHandle {
             runtime_owner_lifetime: Some(runtime_owner_lifetime),
             manager_ref,
             compat_scan_mode,
-            exit_signal: Arc::new(Mutex::new(Some(exit_rx))),
+            exit_signal: JsRuntimeExitSignal::new(exit_rx),
         })
     }
 
@@ -13690,15 +13734,7 @@ impl JsExtensionRuntimeHandle {
             .map(SessionActionOriginSource::capture)
     }
 
-    /// Request the JS runtime thread to shut down gracefully.
-    ///
-    /// Signals shutdown and waits up to `budget` for the thread
-    /// to exit its event loop.  Returns `true` if the runtime exited
-    /// within the budget.
-    pub async fn shutdown(&self, budget: Duration) -> bool {
-        let cx = Cx::for_request();
-        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
-
+    fn request_shutdown(&self) {
         // Stop is a latch, not an ordinary queued command. In particular,
         // waiting to send into a full queue must not consume an unbounded
         // amount of time before the cleanup budget starts.
@@ -13707,33 +13743,18 @@ impl JsExtensionRuntimeHandle {
         } else {
             let _ = self.sender.try_send(JsRuntimeCommand::Shutdown);
         }
+    }
 
-        // Take the exit signal — only the first caller can await it.
-        let exit_rx = {
-            let Ok(mut guard) = self.exit_signal.lock() else {
-                return false;
-            };
-            guard.take()
-        };
-
-        let Some(mut rx) = exit_rx else {
-            // Already shut down or another caller is waiting.
-            return true;
-        };
-
-        match timeout(wall_now(), budget, rx.recv(&cx)).await {
-            Ok(Ok(())) => true,
-            Ok(Err(err)) => {
-                // Sender dropped without explicit ack: runtime is gone, so cleanup is
-                // complete, but log for postmortem visibility.
-                tracing::warn!(
-                    event = "extension_runtime.shutdown_exit_signal_dropped",
-                    budget_ms,
-                    error = %err,
-                    "JS extension runtime exit signal channel closed before ack"
-                );
-                true
-            }
+    /// Request the JS runtime thread to shut down gracefully.
+    ///
+    /// Every caller waits for the same actor-exit acknowledgement, with its
+    /// own budget. A timeout or dropped wait does not consume that receipt or
+    /// let a concurrent caller mistake an in-progress shutdown for success.
+    pub async fn shutdown(&self, budget: Duration) -> bool {
+        self.request_shutdown();
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        match timeout(wall_now(), budget, self.exit_signal.wait()).await {
+            Ok(confirmed) => confirmed,
             Err(_) => {
                 tracing::warn!(
                     event = "extension_runtime.shutdown_timeout",
@@ -24084,7 +24105,11 @@ export default async function(pi) {{
             runtime_owner_lifetime: None,
             manager_ref: Weak::new(),
             compat_scan_mode: false,
-            exit_signal: Arc::new(Mutex::new(None)),
+            exit_signal: {
+                let (sender, receiver) = oneshot::channel();
+                drop(sender);
+                JsRuntimeExitSignal::new(receiver)
+            },
         };
         (
             JsProviderStreamStartGuard {
@@ -25948,7 +25973,24 @@ impl Default for ExtensionManager {
 pub struct ExtensionRegion {
     manager: ExtensionManager,
     cleanup_budget: Duration,
-    shutdown_done: std::sync::atomic::AtomicBool,
+    shutdown_started: AtomicBool,
+    shutdown_clean: AtomicBool,
+    runtime_shutdown_confirmed: AtomicBool,
+}
+
+/// A cancelled shutdown must still signal the actor. This guard deliberately
+/// does not certify cleanup: only the awaited exit receipt can do that.
+struct ExtensionRegionShutdownGuard {
+    runtime: Option<ExtensionRuntimeHandle>,
+    completed: bool,
+}
+
+impl Drop for ExtensionRegionShutdownGuard {
+    fn drop(&mut self) {
+        if !self.completed && let Some(runtime) = &self.runtime {
+            runtime.request_shutdown();
+        }
+    }
 }
 
 impl ExtensionRegion {
@@ -25957,7 +25999,9 @@ impl ExtensionRegion {
         Self {
             manager,
             cleanup_budget: ExtensionManager::DEFAULT_CLEANUP_BUDGET,
-            shutdown_done: std::sync::atomic::AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_clean: AtomicBool::new(false),
+            runtime_shutdown_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -25966,7 +26010,9 @@ impl ExtensionRegion {
         Self {
             manager,
             cleanup_budget: budget,
-            shutdown_done: std::sync::atomic::AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_clean: AtomicBool::new(false),
+            runtime_shutdown_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -25978,36 +26024,87 @@ impl ExtensionRegion {
     /// Consume the region and return the inner manager (caller takes
     /// responsibility for shutdown).
     pub fn into_inner(mut self) -> ExtensionManager {
-        self.shutdown_done
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.shutdown_started.store(true, StdOrdering::Release);
         std::mem::take(&mut self.manager)
+    }
+
+    /// Whether the captured runtime exited with no replacement remaining at
+    /// completion. A hook may have failed before that receipt, so this is
+    /// weaker than a clean shutdown but lets the owning session persist
+    /// accepted hook mutations. The owner must not install another runtime
+    /// after terminal shutdown.
+    pub(crate) fn runtime_shutdown_confirmed(&self) -> bool {
+        self.runtime_shutdown_confirmed.load(StdOrdering::Acquire)
     }
 
     /// Explicitly shut down extensions with the configured budget.
     ///
-    /// Returns `true` if the runtime exited cleanly within the budget.
-    /// Subsequent calls are no-ops and return `true`.
+    /// The budget covers shutdown hooks (including their Session-context
+    /// preparation) and runtime exit together. Returns `true` only when both
+    /// complete successfully. Repeated calls retain that outcome; a concurrent
+    /// or abandoned call cannot report an unconfirmed shutdown as successful.
     pub async fn shutdown(&self) -> bool {
-        if self
-            .shutdown_done
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return true; // already done
+        if self.shutdown_started.swap(true, StdOrdering::AcqRel) {
+            return self.shutdown_clean.load(StdOrdering::Acquire);
         }
-        if let Err(err) = self
+        let started = Instant::now();
+        let mut cleanup = ExtensionRegionShutdownGuard {
+            runtime: self.manager.runtime(),
+            completed: false,
+        };
+        let hooks_clean = match timeout(
+            wall_now(),
+            self.cleanup_budget,
+            self.manager.dispatch_event_with_response(
+                ExtensionEventName::SessionShutdown,
+                None,
+                ExtensionEventName::SessionShutdown.default_timeout_ms(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                let errors = response
+                    .as_ref()
+                    .and_then(|value| value.get("__pi_hook_errors"))
+                    .and_then(Value::as_array);
+                if let Some(errors) = errors.filter(|errors| !errors.is_empty()) {
+                    tracing::warn!(?errors, "session_shutdown extension hooks failed");
+                    false
+                } else {
+                    true
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "session_shutdown extension hook failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("session_shutdown extension hook exceeded cleanup budget");
+                false
+            }
+        };
+        // Always signal shutdown, even after an exhausted hook budget. A zero
+        // remainder still stops admission but cannot invent an exit receipt.
+        let runtime_clean = self
             .manager
-            .dispatch_event(ExtensionEventName::SessionShutdown, None)
-            .await
-        {
-            tracing::warn!("session_shutdown extension hook failed (fail-open): {err}");
-        }
-        self.manager.shutdown(self.cleanup_budget).await
+            .shutdown_runtime(
+                cleanup.runtime.clone(),
+                self.cleanup_budget.saturating_sub(started.elapsed()),
+            )
+            .await;
+        cleanup.completed = true;
+        self.runtime_shutdown_confirmed
+            .store(runtime_clean, StdOrdering::Release);
+        let clean = hooks_clean && runtime_clean;
+        self.shutdown_clean.store(clean, StdOrdering::Release);
+        clean
     }
 }
 
 impl Drop for ExtensionRegion {
     fn drop(&mut self) {
-        if self.shutdown_done.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.shutdown_started.load(StdOrdering::Acquire) {
             return;
         }
         // Releasing the final application manager/handle lifetime signals the
@@ -26026,10 +26123,12 @@ impl std::fmt::Debug for ExtensionRegion {
             .field("manager", &self.manager)
             .field("cleanup_budget", &self.cleanup_budget)
             .field(
-                "shutdown_done",
-                &self
-                    .shutdown_done
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                "shutdown_started",
+                &self.shutdown_started.load(StdOrdering::Relaxed),
+            )
+            .field(
+                "shutdown_clean",
+                &self.shutdown_clean.load(StdOrdering::Relaxed),
             )
             .finish()
     }

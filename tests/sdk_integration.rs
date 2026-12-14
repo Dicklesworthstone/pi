@@ -1072,6 +1072,129 @@ fn sdk_extensions_load_and_expose_registration_surface() {
 // ============================================================================
 
 #[test]
+fn sdk_shutdown_persists_real_extension_hook_mutations() {
+    for store_kind in [
+        pi::session::SessionStoreKind::Jsonl,
+        #[cfg(feature = "sqlite-sessions")]
+        pi::session::SessionStoreKind::Sqlite,
+    ] {
+        for fail_hook in [false, true] {
+            let harness = TestHarness::new("sdk_shutdown_persists_real_extension_hook_mutations");
+            let extension_path = write_sdk_extension(
+                &harness,
+                "shutdown-save.mjs",
+                r#"export default function init(pi) {
+  pi.on("session_shutdown", async () => {
+    await pi.session("appendEntry", {
+      customType: "shutdown-checkpoint",
+      data: { phase: "after-initial-flush" }
+    });
+    await pi.setSessionName("saved by shutdown hook");
+    if (pi.getFlag("fail-shutdown")) throw new Error("shutdown-hook-sentinel");
+  });
+  pi.registerFlag("fail-shutdown", { type: "boolean", default: false });
+}"#,
+            );
+            let cwd = harness.temp_dir().to_path_buf();
+            let mut options = default_session_options(&harness);
+            options.no_session = false;
+            options.extension_paths = vec![extension_path];
+            options.extension_policy = Some("safe".to_string());
+            if fail_hook {
+                options.extension_flags = vec![pi::cli::ExtensionCliFlag {
+                    name: "fail-shutdown".to_string(),
+                    value: Some("true".to_string()),
+                }];
+            }
+
+            run_async(async move {
+                let mut source = Session::create_with_dir_and_store(
+                    Some(cwd.join("saved")),
+                    store_kind,
+                );
+                source.header.cwd = cwd.to_string_lossy().into_owned();
+                source.set_name("before shutdown");
+                source.save().await.expect("save initial session");
+                let path = source.path.clone().expect("initial session path");
+                options.session_path = Some(path.clone());
+                let handle = create_agent_session(options).await.expect("create session");
+                let store = handle.session_store();
+                store
+                    .try_lock()
+                    .expect("session lock")
+                    .set_autosave_durability_mode(pi::session::AutosaveDurabilityMode::Strict);
+                let before = Session::open(path.to_str().unwrap()).await.unwrap();
+                assert_eq!(before.get_name().as_deref(), Some("before shutdown"));
+                assert!(!before.entries.iter().any(|entry| matches!(
+                    entry,
+                    pi::session::SessionEntry::Custom(custom)
+                        if custom.custom_type == "shutdown-checkpoint"
+                )));
+
+                let report = handle.shutdown_owned_resources().await;
+                assert_eq!(
+                    report.completed_cleanly(),
+                    !fail_hook,
+                    "a failed hook must remain a failure after runtime cleanup: {report:?}"
+                );
+                let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+                assert_eq!(reopened.get_name().as_deref(), Some("saved by shutdown hook"));
+                let checkpoints: Vec<_> = reopened
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        pi::session::SessionEntry::Custom(custom)
+                            if custom.custom_type == "shutdown-checkpoint" =>
+                        {
+                            Some(custom)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(checkpoints.len(), 1, "shutdown hooks run exactly once");
+                assert_eq!(
+                    checkpoints[0].data,
+                    Some(json!({ "phase": "after-initial-flush" }))
+                );
+                assert_eq!(
+                    store.try_lock().unwrap().autosave_metrics().pending_mutations,
+                    0
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn sdk_shutdown_hooks_do_not_make_ephemeral_sessions_durable() {
+    let harness = TestHarness::new("sdk_shutdown_hooks_do_not_make_ephemeral_sessions_durable");
+    let extension_path = write_sdk_extension(
+        &harness,
+        "ephemeral-shutdown.mjs",
+        r#"export default function init(pi) {
+  pi.on("session_shutdown", async () => {
+    await pi.setSessionName("ephemeral shutdown state");
+  });
+}"#,
+    );
+    let options = SessionOptions {
+        extension_paths: vec![extension_path],
+        extension_policy: Some("safe".to_string()),
+        session_dir: Some(harness.temp_dir().join("must-not-save")),
+        ..default_session_options(&harness)
+    };
+    run_async(async move {
+        let handle = create_agent_session(options).await.expect("create ephemeral session");
+        let store = handle.session_store();
+        let report = handle.shutdown_owned_resources().await;
+        assert!(report.completed_cleanly(), "{report:?}");
+        let session = store.try_lock().expect("session lock");
+        assert_eq!(session.get_name().as_deref(), Some("ephemeral shutdown state"));
+        assert!(session.path.is_none(), "shutdown must preserve no_session");
+    });
+}
+
+#[test]
 fn sdk_extension_policy_safe_denies_exec_and_records_hostcall_telemetry() {
     let harness =
         TestHarness::new("sdk_extension_policy_safe_denies_exec_and_records_hostcall_telemetry");

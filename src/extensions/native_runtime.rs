@@ -741,6 +741,23 @@ impl ExtensionRuntimeHandle {
         }
     }
 
+    pub(super) fn request_shutdown(&self) {
+        match self {
+            Self::Js(runtime) => runtime.request_shutdown(),
+            Self::NativeRust(runtime) => runtime.closed.store(true, Ordering::Release),
+        }
+    }
+
+    pub(super) fn same_runtime(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Js(left), Self::Js(right)) => Arc::ptr_eq(&left.exit_signal, &right.exit_signal),
+            (Self::NativeRust(left), Self::NativeRust(right)) => {
+                Arc::ptr_eq(&left.state, &right.state)
+            }
+            _ => false,
+        }
+    }
+
     pub async fn shutdown(&self, budget: Duration) -> bool {
         match self {
             Self::Js(runtime) => runtime.shutdown(budget).await,

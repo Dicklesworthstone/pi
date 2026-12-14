@@ -3190,6 +3190,7 @@ pub struct SessionResourceShutdown {
 }
 
 const SESSION_MCP_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SESSION_SHUTDOWN_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl SessionResourceShutdown {
     #[must_use]
@@ -3425,6 +3426,7 @@ impl AgentSessionHandle {
         self,
         job_shutdown: Result<crate::jobs::JobScopeShutdown>,
         service_shutdown: Result<crate::hub::ServiceShutdown>,
+        persist_shutdown_mutations: bool,
         mut report: SessionResourceShutdown,
     ) -> SessionResourceShutdown {
         let job_result = match job_shutdown {
@@ -3447,15 +3449,63 @@ impl AgentSessionHandle {
             report.fail(warning);
         }
 
-        if let Some(region) = self.session.extensions.as_ref()
-            && !region.shutdown().await
-        {
-            let warning = "extension runtime did not stop within its shutdown budget".to_string();
-            tracing::warn!(
-                event = "sdk.session.shutdown.extension_timeout",
-                "{warning}"
-            );
-            report.fail(warning);
+        if let Some(region) = self.session.extensions.as_ref() {
+            if !region.shutdown().await {
+                let warning =
+                    "extension shutdown did not complete cleanly within its budget".to_string();
+                tracing::warn!(
+                    event = "sdk.session.shutdown.extension_timeout",
+                    "{warning}"
+                );
+                report.fail(warning);
+            }
+            // Shutdown hooks can append entries or change session metadata.
+            // The pre-shutdown save only covers mutations made before those
+            // hooks ran. Flush again after the actor has actually stopped,
+            // including partial hook effects when a later hook failed.
+            // A discarded candidate must never save; a committed replacement
+            // may already own this same path and must not be overwritten by
+            // the outgoing handle's older transcript.
+            if persist_shutdown_mutations
+                && self.session.save_enabled()
+                && region.runtime_shutdown_confirmed()
+            {
+                let save = async {
+                    let cx = crate::agent_cx::AgentCx::for_current_or_request();
+                    let mut session = self
+                        .session
+                        .session
+                        .lock(cx.cx())
+                        .await
+                        .map_err(|error| {
+                            Error::session(format!("final shutdown session lock failed: {error}"))
+                        })?;
+                    session.flush_autosave_on_shutdown().await
+                };
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    SESSION_SHUTDOWN_SAVE_TIMEOUT,
+                    save,
+                )
+                .await;
+                let failure = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(format!(
+                        "failed to persist extension shutdown mutations: {error}"
+                    )),
+                    Err(_) => Some(format!(
+                        "extension shutdown autosave exceeded {} seconds",
+                        SESSION_SHUTDOWN_SAVE_TIMEOUT.as_secs()
+                    )),
+                };
+                if let Some(warning) = failure {
+                    tracing::warn!(
+                        event = "sdk.session.shutdown.extension_autosave_failed",
+                        "{warning}"
+                    );
+                    report.fail(warning);
+                }
+            }
         }
 
         if let Some(manager) = self.mcp_manager.clone() {
@@ -3508,6 +3558,7 @@ impl AgentSessionHandle {
         self.shutdown_runtime_resources(
             job_shutdown,
             service_shutdown,
+            false,
             SessionResourceShutdown::default(),
         )
         .await
@@ -3526,6 +3577,7 @@ impl AgentSessionHandle {
         self.shutdown_runtime_resources(
             job_shutdown,
             service_shutdown,
+            false,
             SessionResourceShutdown::default(),
         )
         .await
@@ -3619,7 +3671,7 @@ impl AgentSessionHandle {
                 report.fail(warning);
             }
         }
-        self.shutdown_runtime_resources(job_shutdown, service_shutdown, report)
+        self.shutdown_runtime_resources(job_shutdown, service_shutdown, true, report)
             .await
     }
 

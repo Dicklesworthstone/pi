@@ -30344,7 +30344,8 @@ const __pi_tool_result_json = globalThis.__pi_tool_result_json_native;
 	    }
 
 	    let last = undefined;
-	    const startupHookErrors = [];
+	    // Collect lifecycle failures after every registered hook has had a turn.
+	    const lifecycleHookErrors = [];
 	    for (const entry of handlers) {
 	        const handler = entry && entry.handler;
 	        if (typeof handler !== 'function') continue;
@@ -30356,11 +30357,11 @@ const __pi_tool_result_json = globalThis.__pi_tool_result_json_native;
 	            if (eventName === 'tool_call' || eventName === 'user_bash' || eventName.startsWith('session_before_')) {
 	                throw e;
 	            }
-	            if (eventName === 'startup' || eventName === 'session_start') {
+	            if (eventName === 'startup' || eventName === 'session_start' || eventName === 'session_shutdown') {
 	                const detail = (e && typeof e === 'object' && 'message' in e && e.message)
 	                    ? String(e.message)
 	                    : String(e);
-	                startupHookErrors.push(`[${entry.extensionId}] ${eventName}: ${detail}`);
+	                lifecycleHookErrors.push(`[${entry.extensionId}] ${eventName}: ${detail}`);
 	            }
 	            continue;
 	        }
@@ -30401,8 +30402,8 @@ const __pi_tool_result_json = globalThis.__pi_tool_result_json_native;
             return value;
         }
     }
-    if (startupHookErrors.length > 0) {
-        return { __pi_hook_errors: startupHookErrors };
+    if (lifecycleHookErrors.length > 0) {
+        return { __pi_hook_errors: lifecycleHookErrors };
     }
     return last;
 }

@@ -3180,27 +3180,38 @@ impl ExtensionManager {
     ///
     /// Sends a graceful shutdown to the configured extension runtime thread and waits up to
     /// `budget` for it to exit.  Returns `true` if the runtime exited
-    /// cleanly within the budget.
+    /// within the budget and no replacement remained at completion.
     pub async fn shutdown(&self, budget: Duration) -> bool {
-        let runtime = {
-            let guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.runtime.clone()
-        };
+        self.shutdown_runtime(self.runtime(), budget).await
+    }
 
+    /// Stop a captured runtime, preserving a replacement installed while
+    /// shutdown hooks or actor cleanup were running.
+    pub(super) async fn shutdown_runtime(
+        &self,
+        runtime: Option<ExtensionRuntimeHandle>,
+        budget: Duration,
+    ) -> bool {
         if let Some(runtime) = runtime {
-            let ok = runtime.shutdown(budget).await;
-            // Clear the runtime handle so subsequent calls are no-ops.
+            if !runtime.shutdown(budget).await {
+                // An unconfirmed exit must stay observable and retryable.
+                return false;
+            }
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.runtime = None;
-            ok
+            if guard
+                .runtime
+                .as_ref()
+                .is_some_and(|current| current.same_runtime(&runtime))
+            {
+                guard.runtime = None;
+            }
+            // Confirming the old actor cannot certify a live replacement.
+            guard.runtime.is_none()
         } else {
-            true
+            self.runtime().is_none()
         }
     }
 

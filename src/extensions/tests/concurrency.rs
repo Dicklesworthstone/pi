@@ -286,6 +286,269 @@ mod lab_runtime_tests {
 mod lifecycle {
     use super::*;
 
+    fn pending_exit_runtime() -> (
+        JsExtensionRuntimeHandle,
+        oneshot::Sender<()>,
+        mpsc::Receiver<JsRuntimeCommand>,
+    ) {
+        let (sender, receiver) = mpsc::channel(8);
+        let (exit_tx, exit_rx) = oneshot::channel();
+        (
+            JsExtensionRuntimeHandle {
+                sender,
+                actor_lifecycle: Weak::new(),
+                runtime_owner_lifetime: None,
+                manager_ref: Weak::new(),
+                compat_scan_mode: false,
+                exit_signal: JsRuntimeExitSignal::new(exit_rx),
+            },
+            exit_tx,
+            receiver,
+        )
+    }
+
+    async fn load_shutdown_hook(
+        directory: &Path,
+        source: &str,
+    ) -> (ExtensionManager, JsExtensionRuntimeHandle) {
+        let entry_path = directory.join("shutdown.mjs");
+        std::fs::write(&entry_path, source).expect("write shutdown extension");
+        let manager = ExtensionManager::new();
+        let runtime = JsExtensionRuntimeHandle::start(
+            PiJsRuntimeConfig {
+                cwd: directory.display().to_string(),
+                ..Default::default()
+            },
+            Arc::new(ToolRegistry::new(&[], directory, None)),
+            manager.clone(),
+        )
+        .await
+        .expect("start real JS runtime");
+        manager.set_js_runtime(runtime.clone());
+        manager
+            .load_js_extensions(vec![
+                JsExtensionLoadSpec::from_entry_path(&entry_path).expect("extension spec"),
+            ])
+            .await
+            .expect("load shutdown hook");
+        (manager, runtime)
+    }
+
+    #[test]
+    fn concurrent_runtime_shutdown_waits_for_exit_after_first_waiter_is_dropped() {
+        asupersync::test_utils::run_test(|| async {
+            let (runtime, exit, mut commands) = pending_exit_runtime();
+            let mut first = Box::pin(runtime.shutdown(Duration::from_secs(5)));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(matches!(commands.try_recv(), Ok(JsRuntimeCommand::Shutdown)));
+            let mut second = Box::pin(runtime.shutdown(Duration::from_secs(5)));
+            assert!(
+                futures::poll!(second.as_mut()).is_pending(),
+                "another waiter taking the receipt is not proof of exit"
+            );
+            drop(first);
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            exit.send(&Cx::for_request(), ()).expect("ack actor exit");
+            assert!(second.await);
+            assert!(runtime.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
+    fn timed_out_runtime_shutdown_preserves_the_unconfirmed_exit_receipt() {
+        asupersync::test_utils::run_test(|| async {
+            let (runtime, exit, _commands) = pending_exit_runtime();
+            assert!(!runtime.shutdown(Duration::ZERO).await);
+            assert!(
+                !runtime.shutdown(Duration::ZERO).await,
+                "a previous timeout must not turn into successful cleanup"
+            );
+            exit.send(&Cx::for_request(), ()).expect("ack actor exit");
+            assert!(runtime.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
+    fn manager_retains_unconfirmed_shutdown_for_a_later_exit_receipt() {
+        asupersync::test_utils::run_test(|| async {
+            let manager = ExtensionManager::new();
+            let (runtime, exit, _commands) = pending_exit_runtime();
+            manager.set_js_runtime(runtime);
+            assert!(!manager.shutdown(Duration::ZERO).await);
+            assert!(manager.js_runtime().is_some());
+            assert!(!manager.shutdown(Duration::ZERO).await);
+            exit.send(&Cx::for_request(), ()).expect("ack actor exit");
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+            assert!(manager.runtime().is_none());
+        });
+    }
+
+    #[test]
+    fn old_runtime_shutdown_does_not_clear_a_concurrent_replacement() {
+        asupersync::test_utils::run_test(|| async {
+            let manager = ExtensionManager::new();
+            let (runtime, exit, _commands) = pending_exit_runtime();
+            manager.set_js_runtime(runtime);
+            let mut shutdown = Box::pin(manager.shutdown(Duration::from_secs(5)));
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            let replacement = NativeRustExtensionRuntimeHandle::start().await.unwrap();
+            manager.set_native_runtime(replacement.clone());
+            exit.send(&Cx::for_request(), ()).expect("ack old actor exit");
+            assert!(!shutdown.await, "a replacement remains live");
+            assert!(manager.native_runtime().is_some());
+            assert!(replacement.module_resolution_snapshot().await.is_ok());
+            assert!(manager.shutdown(Duration::ZERO).await);
+        });
+    }
+
+    #[test]
+    fn region_budget_includes_shutdown_hook_context_lock() {
+        asupersync::test_utils::run_test(|| async {
+            let directory = tempdir().expect("tempdir");
+            let (manager, runtime) = load_shutdown_hook(
+                directory.path(),
+                "export default pi => pi.on('session_shutdown', async () => {});",
+            )
+            .await;
+            let session = Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            ));
+            manager.set_session(Arc::new(crate::session::SessionHandle(Arc::clone(&session))));
+            let held_store = session.try_lock().expect("hold context preparation");
+            let region = ExtensionRegion::with_budget(manager, Duration::from_millis(20));
+            let result = timeout(wall_now(), Duration::from_secs(2), region.shutdown())
+                .await
+                .expect("the region budget must include waiting for Session context");
+            assert!(!result);
+            drop(held_store);
+            assert!(runtime.shutdown(Duration::from_secs(5)).await);
+            assert!(!region.shutdown().await, "failed hook outcome remains failed");
+        });
+    }
+
+    #[test]
+    fn region_shutdown_preserves_a_replacement_installed_during_hook_preparation() {
+        asupersync::test_utils::run_test(|| async {
+            let directory = tempdir().expect("tempdir");
+            let (manager, runtime) = load_shutdown_hook(
+                directory.path(),
+                "export default pi => pi.on('session_shutdown', async () => {});",
+            )
+            .await;
+            let session = Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            ));
+            manager.set_session(Arc::new(crate::session::SessionHandle(Arc::clone(&session))));
+            let held_store = session.try_lock().expect("hold context preparation");
+            let region = ExtensionRegion::new(manager);
+            let mut shutdown = Box::pin(region.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            let replacement = NativeRustExtensionRuntimeHandle::start().await.unwrap();
+            region.manager().set_native_runtime(replacement.clone());
+            drop(held_store);
+            assert!(!shutdown.await, "the replacement has not been shut down");
+            assert!(!region.runtime_shutdown_confirmed());
+            assert!(runtime.shutdown(Duration::from_secs(5)).await);
+            assert!(region.manager().native_runtime().is_some());
+            assert!(replacement.module_resolution_snapshot().await.is_ok());
+            assert!(region.manager().shutdown(Duration::ZERO).await);
+        });
+    }
+
+    #[test]
+    fn dropping_region_shutdown_during_context_preparation_still_stops_actor() {
+        asupersync::test_utils::run_test(|| async {
+            let directory = tempdir().expect("tempdir");
+            let (manager, runtime) = load_shutdown_hook(
+                directory.path(),
+                "export default pi => pi.on('session_shutdown', async () => {});",
+            )
+            .await;
+            let actor = runtime.actor_lifecycle.upgrade().expect("live actor");
+            let session = Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            ));
+            manager.set_session(Arc::new(crate::session::SessionHandle(Arc::clone(&session))));
+            let held_store = session.try_lock().expect("hold context preparation");
+            let region = ExtensionRegion::new(manager);
+            let mut shutdown = Box::pin(region.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            assert!(!region.shutdown().await, "pending cleanup is not confirmed");
+            drop(shutdown);
+            assert!(
+                actor.is_stopped(),
+                "cancelled hook preparation must stop admission"
+            );
+            drop(held_store);
+            assert!(!region.runtime_shutdown_confirmed());
+            assert!(
+                !region.shutdown().await,
+                "abandonment cannot manufacture success"
+            );
+            assert!(runtime.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
+    fn region_times_out_a_real_uncooperative_shutdown_hook_and_keeps_failure() {
+        asupersync::test_utils::run_test(|| async {
+            let directory = tempdir().expect("tempdir");
+            let (manager, runtime) = load_shutdown_hook(
+                directory.path(),
+                "export default pi => pi.on('session_shutdown', async () => { await new Promise(() => {}); });",
+            )
+            .await;
+            let region = ExtensionRegion::with_budget(manager, Duration::from_millis(20));
+            assert!(
+                !timeout(wall_now(), Duration::from_secs(2), region.shutdown())
+                    .await
+                    .expect("uncooperative hook must not outlive region admission budget")
+            );
+            assert!(runtime.shutdown(Duration::from_secs(5)).await);
+            assert!(!region.shutdown().await);
+        });
+    }
+
+    #[test]
+    fn failed_shutdown_hook_still_records_confirmed_actor_exit() {
+        asupersync::test_utils::run_test(|| async {
+            let directory = tempdir().expect("tempdir");
+            let (manager, _runtime) = load_shutdown_hook(
+                directory.path(),
+                r#"export default pi => {
+  pi.on("session_shutdown", async () => {
+    throw new Error("shutdown fixture failure");
+  });
+  pi.on("session_shutdown", async () => {
+    await pi.session("appendEntry", {
+      customType: "shutdown-after-failure",
+      data: { continued: true }
+    });
+  });
+};"#,
+            )
+            .await;
+            let session = Arc::new(asupersync::sync::Mutex::new(
+                crate::session::Session::in_memory(),
+            ));
+            manager.set_session(Arc::new(crate::session::SessionHandle(Arc::clone(&session))));
+            let region = ExtensionRegion::new(manager);
+            assert!(!region.shutdown().await);
+            assert!(region.runtime_shutdown_confirmed());
+            assert!(region.manager().runtime().is_none());
+            assert!(!region.shutdown().await);
+            let saved = session.try_lock().expect("session after actor exit");
+            assert!(
+                saved.entries.iter().any(|entry| matches!(
+                    entry,
+                    crate::session::SessionEntry::Custom(custom)
+                        if custom.custom_type == "shutdown-after-failure"
+                )),
+                "later shutdown hooks must still run after an earlier hook fails"
+            );
+        });
+    }
+
     #[test]
     fn region_shutdown_returns_true_when_no_runtime() {
         asupersync::test_utils::run_test(|| async {
@@ -293,6 +556,7 @@ mod lifecycle {
             let region = ExtensionRegion::new(manager);
             let ok = region.shutdown().await;
             assert!(ok, "shutdown should succeed when no JS runtime is running");
+            assert!(region.runtime_shutdown_confirmed());
         });
     }
 
@@ -360,7 +624,7 @@ mod lifecycle {
                 runtime_owner_lifetime: None,
                 manager_ref: Arc::downgrade(&manager.inner),
                 compat_scan_mode: false,
-                exit_signal: Arc::new(Mutex::new(Some(exit_rx))),
+                exit_signal: JsRuntimeExitSignal::new(exit_rx),
             };
 
             let ok = timeout(
@@ -453,7 +717,7 @@ mod lifecycle {
             let manager = ExtensionManager::new();
             let region = ExtensionRegion::new(manager);
             let _manager = region.into_inner();
-            // into_inner marks shutdown_done=true, so drop is silent.
+            // into_inner transfers shutdown responsibility, so drop is silent.
         });
     }
 

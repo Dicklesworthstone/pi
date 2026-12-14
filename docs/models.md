@@ -2,6 +2,20 @@
 
 Pi loads available models from a built-in registry and an optional user-defined `models.json`.
 
+## Updating an active model
+
+A catalog refresh updates available choices while the active provider keeps its
+installed configuration. Reselect the same provider/model to apply changed
+endpoints, compatibility settings, model limits, or configured credential
+fallbacks. These settings move together with the provider instance; a failed
+selection save leaves the previous runtime configuration in place. Normal
+account credential refresh still resolves against the installed configuration.
+
+RPC `get_state` describes the installed model, while `get_available_models`
+reports the current catalog. Retaining the last installed model in state does
+not restore a removed extension registration's authority for requests or
+selection.
+
 ## Planning model in the default terminal
 
 The default terminal can use a dedicated planning model while keeping the model

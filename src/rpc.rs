@@ -5043,6 +5043,15 @@ async fn run_with_input(
             }
 
             "get_state" => {
+                // This display-only reader retains the installed row without
+                // acquiring the AgentSession lock held by a streaming turn.
+                let active_entry = match model_catalog.current_model_entry() {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        let _ = out_tx.send(response_error_with_hints(id, "get_state", &error));
+                        continue;
+                    }
+                };
                 let catalog = match model_catalog.registry_snapshot() {
                     Ok(registry) => RpcModelCatalog::new(registry, &options),
                     Err(error) => {
@@ -5064,7 +5073,13 @@ async fn run_with_input(
                         })?;
                     SessionStateInputs::capture(
                         &inner_session,
-                        catalog.header_model(&inner_session),
+                        active_entry.as_ref().or_else(|| {
+                            catalog
+                                .registry
+                                .is_none()
+                                .then(|| catalog.header_model(&inner_session))
+                                .flatten()
+                        }),
                         &options.config,
                     )
                 };
@@ -5231,6 +5246,7 @@ async fn run_with_input(
                         stream_options.thinking_level = Some(clamped_level);
                     }
                     guard.set_compaction_context_window(context_window_tokens_for_entry(&entry));
+                    guard.bind_current_model_entry(&entry);
                     guard.refresh_extension_completion_host_state();
                     if let Some(region) = &guard.extensions {
                         region.manager().set_current_model(
@@ -5343,17 +5359,11 @@ async fn run_with_input(
                             continue;
                         }
                     };
-                    let runtime_provider = guard.agent.provider().name().to_string();
-                    let runtime_model_id = guard.agent.provider().model_id().to_string();
                     let inner_session = guard.session.lock(&cx).await.map_err(|err| {
                         Error::session(format!("inner session lock failed: {err}"))
                     })?;
-                    let entry = catalog.current_or_runtime(
-                        &inner_session,
-                        &runtime_provider,
-                        &runtime_model_id,
-                    );
-                    if entry.is_some_and(ModelEntry::has_fixed_reasoning) {
+                    let entry = catalog.active_entry(&guard, &inner_session);
+                    if entry.as_ref().is_some_and(ModelEntry::has_fixed_reasoning) {
                         let _ = out_tx.send(response_error(
                             id,
                             "set_thinking_level",
@@ -5402,19 +5412,11 @@ async fn run_with_input(
                             continue;
                         }
                     };
-                    let runtime_provider = guard.agent.provider().name().to_string();
-                    let runtime_model_id = guard.agent.provider().model_id().to_string();
                     let entry = {
                         let inner_session = guard.session.lock(&cx).await.map_err(|err| {
                             Error::session(format!("inner session lock failed: {err}"))
                         })?;
-                        catalog
-                            .current_or_runtime(
-                                &inner_session,
-                                &runtime_provider,
-                                &runtime_model_id,
-                            )
-                            .cloned()
+                        catalog.active_entry(&guard, &inner_session)
                     };
                     let Some(entry) = entry else {
                         let _ =
@@ -5445,22 +5447,28 @@ async fn run_with_input(
                     levels[(current_index + 1) % levels.len()]
                 }; // Drop guard here
 
-                // Apply thinking level without holding lock across await
-                if let Err(err) =
-                    apply_thinking_level(Arc::clone(&session), Arc::clone(&shared_state), next)
-                        .await
+                // Revalidate against the installed model after acquiring admission.
+                let selected = match apply_thinking_level(
+                    Arc::clone(&session),
+                    Arc::clone(&shared_state),
+                    next,
+                )
+                .await
                 {
-                    let _ = out_tx.send(response_error_with_hints(
-                        id.clone(),
-                        "cycle_thinking_level",
-                        &err,
-                    ));
-                    continue;
-                }
+                    Ok(selected) => selected,
+                    Err(err) => {
+                        let _ = out_tx.send(response_error_with_hints(
+                            id.clone(),
+                            "cycle_thinking_level",
+                            &err,
+                        ));
+                        continue;
+                    }
+                };
                 let _ = out_tx.send(response_ok(
                     id,
                     "cycle_thinking_level",
-                    Some(json!({ "level": next.to_string() })),
+                    Some(json!({ "level": selected.to_string() })),
                 ));
             }
 
@@ -7024,6 +7032,7 @@ async fn run_with_input(
                             guard.set_compaction_context_window(
                                 context_window_tokens_for_entry(&entry),
                             );
+                            guard.bind_current_model_entry(&entry);
                             guard.refresh_extension_completion_host_state();
                             if let Some(region) = &guard.extensions {
                                 region.manager().set_current_model(
@@ -7397,6 +7406,7 @@ async fn run_with_input(
                             guard.set_compaction_context_window(
                                 context_window_tokens_for_entry(&entry),
                             );
+                            guard.bind_current_model_entry(&entry);
                             guard.refresh_extension_completion_host_state();
                             if let Some(region) = &guard.extensions {
                                 region.manager().set_current_model(
@@ -8604,14 +8614,12 @@ async fn run_prompt_with_retry_owned(
                                 break;
                             }
                         };
-                        let runtime_provider = guard.agent.provider().name().to_string();
-                        let runtime_model_id = guard.agent.provider().model_id().to_string();
                         let session_store = Arc::clone(&guard.session);
                         let inner_session = OwnedMutexGuard::lock(session_store, &cx).await.ok();
                         inner_session.and_then(|inner| {
                             catalog
-                                .current_or_runtime(&inner, &runtime_provider, &runtime_model_id)
-                                .map(|e| e.model.context_window)
+                                .active_entry(&guard, &inner)
+                                .map(|entry| entry.model.context_window)
                         })
                     } else {
                         None
@@ -18241,9 +18249,7 @@ async fn maybe_auto_compact(
             return;
         };
         inner_session.ensure_entry_ids();
-        let Some(entry) =
-            catalog.current_or_runtime(&inner_session, reader.name(), reader.model_id())
-        else {
+        let Some(entry) = catalog.active_entry(&guard, &inner_session) else {
             return;
         };
         let mut settings = options
@@ -19487,6 +19493,23 @@ impl<'a> RpcModelCatalog<'a> {
             .or_else(|| self.find(runtime_provider, runtime_model_id))
     }
 
+    /// Capabilities belong to the installed provider until a selection commits.
+    /// Only legacy hosts without a registry resolve active rows from RPC options.
+    fn active_entry(
+        &self,
+        agent_session: &AgentSession,
+        session: &crate::session::Session,
+    ) -> Option<ModelEntry> {
+        agent_session.current_model_entry().or_else(|| {
+            if self.registry.is_some() {
+                return None;
+            }
+            let provider = agent_session.agent.provider();
+            self.current_or_runtime(session, provider.name(), provider.model_id())
+                .cloned()
+        })
+    }
+
     /// Keep the host's offered identities and ordering, refresh their metadata,
     /// then append newly ready registrations. Removed rows never fall back to
     /// stale startup copies; selected rows still undergo credential admission.
@@ -19580,7 +19603,7 @@ async fn apply_thinking_level(
     session: Arc<asupersync::sync::Mutex<AgentSession>>,
     shared_state: Arc<asupersync::sync::Mutex<RpcSharedState>>,
     level: crate::model::ThinkingLevel,
-) -> Result<()> {
+) -> Result<crate::model::ThinkingLevel> {
     let cx = AgentCx::for_current_or_request();
     apply_thinking_level_for_session(session, shared_state, level, &cx).await
 }
@@ -19590,7 +19613,7 @@ async fn apply_thinking_level_for_session(
     shared_state: Arc<asupersync::sync::Mutex<RpcSharedState>>,
     level: crate::model::ThinkingLevel,
     cx: &AgentCx,
-) -> Result<()> {
+) -> Result<crate::model::ThinkingLevel> {
     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), cx)
         .await
         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
@@ -19598,14 +19621,13 @@ async fn apply_thinking_level_for_session(
     // Reserving admission first also leaves cancelled preparation harmless.
     let admission = guard.provider_admission_gate();
     let _provider_authority = admission.acquire_transition_authority(cx).await?;
-    if guard
-        .current_model_entry()
-        .is_some_and(|entry| entry.has_fixed_reasoning())
-    {
+    let active_entry = guard.current_model_entry();
+    if active_entry.as_ref().is_some_and(ModelEntry::has_fixed_reasoning) {
         return Err(Error::validation(
             "This model uses fixed reasoning and does not support an adjustable thinking level",
         ));
     }
+    let level = active_entry.map_or(level, |entry| entry.clamp_thinking_level(level));
     let mut state = OwnedMutexGuard::lock(shared_state, cx)
         .await
         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -19651,7 +19673,7 @@ async fn apply_thinking_level_for_session(
     if changed {
         state.provider_admission.clear();
     }
-    Ok(())
+    Ok(level)
 }
 
 async fn apply_model_change(
@@ -19884,6 +19906,7 @@ async fn cycle_model_for_rpc(
         stream_options.thinking_level = Some(next_thinking);
     }
     guard.set_compaction_context_window(context_window_tokens_for_entry(&next_entry));
+    guard.bind_current_model_entry(&next_entry);
     guard.refresh_extension_completion_host_state();
     if let Some(region) = &guard.extensions {
         region.manager().set_current_model(
@@ -34017,6 +34040,216 @@ export default function init(pi) {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // Exercise public RPC commands against installed and advertised capabilities.
+    fn rpc_registry_refresh_keeps_active_capabilities_until_model_selection() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for (fixed, reasoning, advertised_fixed, advertised_reasoning) in [
+                (true, true, false, true),
+                (false, true, true, true),
+                (false, true, false, false),
+                (false, false, false, true),
+            ] {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let mut active = fixed_reasoning_morse_entry();
+                active.model.reasoning = reasoning;
+                active.model.input = vec![InputType::Text, InputType::Image];
+                active.model.context_window = 131_072;
+                if !fixed {
+                    active.compat = None;
+                }
+                let mut advertised = fixed_reasoning_morse_entry();
+                advertised.model.reasoning = advertised_reasoning;
+                advertised.model.context_window = 32_768;
+                advertised.model.input = vec![InputType::Text];
+                if !advertised_fixed {
+                    advertised.compat = None;
+                }
+                let provider = providers::create_provider(&active, None).expect("provider");
+                let initial = if reasoning { ThinkingLevel::High } else { ThinkingLevel::Off };
+                let mut stored = Session::in_memory();
+                stored.set_model_header(
+                    Some(active.model.provider.clone()),
+                    Some(active.model.id.clone()),
+                    Some(initial.to_string()),
+                );
+                let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![active.clone()]),
+                );
+                agent_session.agent.stream_options_mut().thinking_level = Some(initial);
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![advertised.clone()]),
+                );
+                let store = Arc::clone(&agent_session.session);
+                let mut options = build_test_rpc_options(&handle, temp.path().join("auth.json"));
+                options.available_models = vec![advertised.clone()];
+                let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(4);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(64);
+                let out_rx = Arc::new(Mutex::new(out_rx));
+                let server = handle.spawn(async move {
+                    Box::pin(run(agent_session, options, in_rx, out_tx)).await
+                });
+
+                let state = send_recv(&in_tx, &out_rx, r#"{"type":"get_state"}"#, "active metadata").await;
+                assert_ok(&state, "get_state");
+                assert_eq!(state["data"]["model"], rpc_model_from_entry(&active));
+                assert_eq!(state["data"]["contextWindow"], 131_072);
+                let available = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"get_available_models"}"#, "fresh available metadata",
+                ).await;
+                assert_ok(&available, "get_available_models");
+                assert_eq!(available["data"]["models"][0], rpc_model_from_entry(&advertised));
+
+                let changed = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"set_thinking_level","level":"max"}"#, "active effort",
+                ).await;
+                if fixed {
+                    assert_err(&changed, "set_thinking_level");
+                } else {
+                    assert_ok(&changed, "set_thinking_level");
+                }
+                let cycled = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"cycle_thinking_level"}"#, "active effort cycle",
+                ).await;
+                assert_ok(&cycled, "cycle_thinking_level");
+                if fixed || !reasoning {
+                    assert_eq!(cycled.get("data"), Some(&Value::Null));
+                } else {
+                    assert_eq!(cycled["data"]["level"], "off");
+                }
+                let state = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"get_state"}"#, "unchanged installed configuration",
+                ).await;
+                assert_ok(&state, "get_state");
+                assert_eq!(state["data"]["model"], rpc_model_from_entry(&active));
+                assert_eq!(state["data"]["thinkingLevel"], if fixed { "high" } else { "off" });
+                {
+                    let cx = AgentCx::for_request();
+                    let stored = store.lock(cx.cx()).await.expect("stored session");
+                    assert_eq!(stored.entries.len(), if !fixed && reasoning { 1 } else { 0 });
+                }
+                drop(in_tx);
+                server.await.expect("RPC shutdown");
+            }
+        });
+    }
+
+    #[test]
+    fn apply_thinking_level_reclamps_to_installed_capabilities_after_registry_refresh() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            for reasoning in [false, true] {
+                let mut active = fixed_reasoning_morse_entry();
+                active.model.reasoning = reasoning;
+                active.compat = Some(serde_json::from_value(json!({
+                    "supportsReasoningEffort": true,
+                    "reasoningRequired": true,
+                    "thinkingLevelMap": {
+                        "off": null, "minimal": null, "low": "low", "medium": null,
+                        "high": null, "xhigh": null, "max": null
+                    }
+                })).expect("sparse reasoning capabilities"));
+                let mut advertised = active.clone();
+                advertised.model.reasoning = true;
+                advertised.compat = None;
+                let provider = providers::create_provider(&active, None).expect("provider");
+                let mut stored = Session::in_memory();
+                stored.set_model_header(
+                    Some(active.model.provider.clone()),
+                    Some(active.model.id.clone()),
+                    Some("off".to_string()),
+                );
+                let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![active]),
+                );
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![advertised]),
+                );
+                let admission = agent_session.provider_admission_gate();
+                let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+                let shared = Arc::new(asupersync::sync::Mutex::new(
+                    RpcSharedState::new_with_provider_admission(&Config::default(), admission),
+                ));
+                let cx = AgentCx::for_request();
+                let effective = apply_thinking_level_for_session(
+                    Arc::clone(&session), shared, ThinkingLevel::Max, &cx,
+                ).await.expect("direct thinking request");
+                let expected = if reasoning { ThinkingLevel::Low } else { ThinkingLevel::Off };
+                assert_eq!(effective, expected);
+                let guard = session.lock(&cx).await.expect("agent session");
+                assert_eq!(guard.agent.stream_options().thinking_level, Some(expected));
+                let stored = guard.session.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(stored.header.thinking_level, Some(expected.to_string()));
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_model_cycle_confirms_the_selected_configuration_before_later_refresh() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let mut first = fixed_reasoning_morse_entry();
+            first.model.id = "first".to_string();
+            first.compat = None;
+            let mut selected = first.clone();
+            selected.model.id = "second".to_string();
+            selected.model.base_url = "https://selected.example.test/v1".to_string();
+            selected.model.context_window = 65_536;
+            selected.model.max_tokens = 4_096;
+            let provider = providers::create_provider(&first, None).expect("provider");
+            let mut stored = Session::in_memory();
+            stored.set_model_header(
+                Some(first.model.provider.clone()),
+                Some(first.model.id.clone()),
+                Some("off".to_string()),
+            );
+            let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![first.clone(), selected.clone()]),
+            );
+            let options = rpc_options_with_models(vec![first, selected.clone()]);
+            let mut shared = RpcSharedState::new(&options.config);
+            let admission = agent_session.provider_admission_gate();
+            let cx = AgentCx::for_request();
+            let authority = admission.acquire_transition_authority(&cx).await.expect("authority");
+            let result = cycle_model_for_rpc(&mut agent_session, &mut shared, &options, &authority)
+                .await.expect("cycle").expect("selected model");
+            assert_eq!(result.0.model.id, selected.model.id);
+            let installed = agent_session.agent.provider();
+            let key = agent_session.agent.stream_options().api_key.clone();
+            let mut advertised = selected.clone();
+            advertised.model.base_url = "https://advertised.example.test/v1".to_string();
+            advertised.model.context_window = 32_768;
+            advertised.model.max_tokens = 2_048;
+            advertised.api_key = Some("new-advertised-key".to_string());
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![advertised]),
+            );
+            assert!(Arc::ptr_eq(&installed, &agent_session.agent.provider()));
+            let active = agent_session.current_model_entry().expect("bound selected entry");
+            assert_eq!(active.model.base_url, selected.model.base_url);
+            assert_eq!(active.model.context_window, selected.model.context_window);
+            assert_eq!(agent_session.agent.stream_options().api_key, key);
+            assert_eq!(agent_session.agent.stream_options().max_tokens, Some(selected.model.max_tokens));
+            let catalog = rpc_model_catalog(&agent_session, &options).expect("catalog");
+            let stored = agent_session.session.lock(cx.cx()).await.expect("stored session");
+            assert_eq!(
+                catalog.active_entry(&agent_session, &stored).expect("active row").model.context_window,
+                selected.model.context_window,
+            );
+        });
+    }
+
+    #[test]
     fn apply_thinking_level_inherits_cancelled_context_without_partial_mutation() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -34274,9 +34507,13 @@ export default function init(pi) {
                 )
                 .await;
                 assert_ok(&state, "get_state");
-                assert_eq!(state["data"]["model"]["baseUrl"], route);
-                assert_eq!(state["data"]["model"]["name"], format!("Live {generation}"));
-                assert_eq!(state["data"]["contextWindow"], context_window);
+                assert_eq!(
+                    state["data"]["model"]["baseUrl"],
+                    "https://extension-1.example.test/v1",
+                    "publishing a catalog must not replace the installed provider"
+                );
+                assert_eq!(state["data"]["model"]["name"], "Live 1");
+                assert_eq!(state["data"]["contextWindow"], 65_536);
                 let thinking = send_recv(
                     &in_tx,
                     &out_rx,
@@ -34293,8 +34530,8 @@ export default function init(pi) {
                 )
                 .await;
                 assert_eq!(
-                    state["data"]["thinkingLevel"],
-                    if reasoning { "high" } else { "off" }
+                    state["data"]["thinkingLevel"], "high",
+                    "thinking controls use the installed generation until explicit selection"
                 );
                 let selected = send_recv(
                     &in_tx,
@@ -34305,6 +34542,17 @@ export default function init(pi) {
                 .await;
                 assert_ok(&selected, "set_model");
                 assert_eq!(selected["data"]["baseUrl"], route);
+                let installed = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"get_state"}"#, "selected provider generation",
+                ).await;
+                assert_ok(&installed, "get_state");
+                assert_eq!(installed["data"]["model"]["baseUrl"], route);
+                assert_eq!(installed["data"]["model"]["name"], format!("Live {generation}"));
+                assert_eq!(installed["data"]["contextWindow"], context_window);
+                assert_eq!(
+                    installed["data"]["thinkingLevel"],
+                    if reasoning { "high" } else { "off" }
+                );
             }
 
             manager
@@ -34328,10 +34576,14 @@ export default function init(pi) {
             )
             .await;
             assert_ok(&state, "get_state");
-            assert!(
-                state["data"]["model"].is_null(),
-                "removed aliases must not resolve to a native route"
+            // Reporting the retained installed row does not re-admit its
+            // retired registration for credentials or model selection.
+            assert_eq!(state["data"]["model"]["provider"], "open-router");
+            assert_eq!(
+                state["data"]["model"]["baseUrl"],
+                "https://extension-2.example.test/v1"
             );
+            assert_eq!(state["data"]["contextWindow"], 98_304);
             let removed = send_recv(
                 &in_tx,
                 &out_rx,

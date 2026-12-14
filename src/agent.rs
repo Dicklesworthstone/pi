@@ -9328,6 +9328,26 @@ impl ExtensionModelCatalog {
         Ok(self.snapshot()?.registry)
     }
 
+    /// Describe the installed provider without acquiring the outer session
+    /// lock. This display-only snapshot can include a retired extension row;
+    /// it must never supply credentials or authorize a model selection.
+    pub(crate) fn current_model_entry(&self) -> Result<Option<ModelEntry>> {
+        let state = {
+            let target = self
+                .state
+                .lock()
+                .map_err(|_| Error::session("the live model catalog is unavailable"))?;
+            Arc::clone(&target)
+        };
+        let mut state = state
+            .lock()
+            .map_err(|_| Error::session("the live model catalog is unavailable"))?;
+        state.refresh_provider_catalog()?;
+        Ok(state
+            .compaction_models
+            .displayed_current_entry(&state.provider))
+    }
+
     pub(crate) fn snapshot(&self) -> Result<ExtensionModelCatalogSnapshot> {
         // Release the publication lock before consulting the runtime catalog.
         // Runtime refresh and host-state writers only acquire the inner lock.
@@ -9422,6 +9442,7 @@ impl ExtensionModelCatalogSnapshot {
 struct AutomaticCompactionProvider {
     inner: Arc<dyn Provider>,
     entry: Option<ModelEntry>,
+    admission_error: Option<String>,
     auth: Option<AuthStorage>,
     explicit_key: Option<String>,
 }
@@ -9453,6 +9474,9 @@ impl Provider for AutomaticCompactionProvider {
         context: &Context<'_>,
         options: &StreamOptions,
     ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
+        if let Some(error) = &self.admission_error {
+            return Err(Error::validation(error.clone()));
+        }
         let mut options = options.clone();
         ExtensionCompactionModelState::refresh_key_from_sources(
             self.inner.as_ref(),
@@ -9465,9 +9489,76 @@ impl Provider for AutomaticCompactionProvider {
     }
 }
 
+/// The catalog configuration used by one installed provider instance. A newer
+/// registry cannot change that instance's endpoint or capabilities in place.
+#[derive(Clone)]
+struct ActiveModelBinding {
+    provider: Arc<dyn Provider>,
+    entry: ModelEntry,
+    // A host-state refresh can observe an injected Arc before its matching
+    // registry arrives. That guess must not become an installed configuration.
+    confirmed: bool,
+}
+
+impl ActiveModelBinding {
+    fn new(provider: &Arc<dyn Provider>, entry: ModelEntry) -> Self {
+        Self {
+            provider: provider
+                .unguarded_provider()
+                .unwrap_or_else(|| Arc::clone(provider)),
+            entry,
+            confirmed: true,
+        }
+    }
+
+    fn matches_provider(&self, provider: &Arc<dyn Provider>) -> bool {
+        let provider = provider
+            .unguarded_provider()
+            .unwrap_or_else(|| Arc::clone(provider));
+        Arc::ptr_eq(&self.provider, &provider)
+    }
+
+    fn configuration_changed(&self, provider: &Arc<dyn Provider>, entry: &ModelEntry) -> bool {
+        if !self.confirmed || !self.matches_provider(provider) {
+            // An embedder installed its own provider. Neither a previous
+            // instance nor an inferred row identifies its configuration.
+            return false;
+        }
+        let installed = &self.entry;
+        let same_model = installed.model.id == entry.model.id
+            && installed.model.api == entry.model.api
+            && installed.model.provider == entry.model.provider
+            && installed.model.base_url == entry.model.base_url
+            && installed.model.reasoning == entry.model.reasoning
+            && installed.model.input == entry.model.input
+            && installed.model.cost == entry.model.cost
+            && installed.model.context_window == entry.model.context_window
+            && installed.model.max_tokens == entry.model.max_tokens
+            && installed.model.headers == entry.model.headers;
+        // Include the complete compatibility contract so a new transport flag
+        // cannot silently keep an older provider instance alive.
+        let same_compat = match (
+            serde_json::to_value(&installed.compat),
+            serde_json::to_value(&entry.compat),
+        ) {
+            (Ok(installed), Ok(current)) => installed == current,
+            _ => false,
+        };
+        // ubs:ignore[rust.security.constant-time-compare] Local configuration change detection, not credential authentication.
+        !(same_model
+            && same_compat
+            && installed.api_key == entry.api_key
+            && installed.headers == entry.headers
+            && installed.auth_header == entry.auth_header
+            && installed.oauth_config == entry.oauth_config
+            && installed.configured_api_key_fallback() == entry.configured_api_key_fallback())
+    }
+}
+
 #[derive(Clone, Default)]
 struct ExtensionCompactionModelState {
     registry: Option<Arc<ModelRegistry>>,
+    active_model_binding: Option<ActiveModelBinding>,
     provider_manager: crate::extensions::ExtensionManagerHandle,
     provider_revision: Option<u64>,
     active_extension_model: bool,
@@ -9480,6 +9571,73 @@ struct ExtensionCompactionModelState {
 }
 
 impl ExtensionCompactionModelState {
+    /// Keep the installed instance bound to its original row while catalogs are
+    /// refreshed. On first attachment, trust the caller's matching registry row
+    /// without replacing a provider that an embedder may have injected.
+    fn bind_active_model(
+        &mut self,
+        provider: &Arc<dyn Provider>,
+        fallback: Option<&ModelEntry>,
+    ) -> Option<ModelEntry> {
+        if let Some(binding) = &self.active_model_binding
+            && binding.confirmed
+            && binding.matches_provider(provider)
+        {
+            return Some(binding.entry.clone());
+        }
+        let entry = fallback.cloned().or_else(|| {
+            self.registry
+                .as_ref()
+                .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+        });
+        self.active_model_binding = entry.as_ref().map(|entry| {
+            let mut binding = ActiveModelBinding::new(provider, entry.clone());
+            binding.confirmed = fallback.is_some();
+            binding
+        });
+        entry.filter(|_| fallback.is_some())
+    }
+
+    /// Descriptive metadata only. A retained extension row does not authorize
+    /// requests or re-selection after its registration has been removed.
+    fn displayed_current_entry(&self, provider: &Arc<dyn Provider>) -> Option<ModelEntry> {
+        if let Some(binding) = &self.active_model_binding {
+            return (binding.confirmed && binding.matches_provider(provider))
+                .then(|| binding.entry.clone());
+        }
+        // Legacy completion hosts may be initialized directly with a catalog.
+        self.registry
+            .as_ref()
+            .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+    }
+
+    fn current_entry(&self, provider: &Arc<dyn Provider>) -> Result<Option<ModelEntry>> {
+        let catalog_entry = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.find(provider.name(), provider.model_id()));
+        let active_extension_registered = self.registry.as_ref().is_some_and(|registry| {
+            registry.extension_manages_model(provider.name(), provider.model_id())
+        });
+        if (self.active_extension_model && !active_extension_registered)
+            || (catalog_entry.is_none()
+                && self.registry.as_ref().is_some_and(|registry| {
+                    registry.extension_provider_was_registered(provider.name())
+                }))
+        {
+            // Removing an extension overlay can restore a host row with the
+            // same IDs. That row cannot authorize the old extension instance.
+            // Live replacement generations retain separate prepare/resolve
+            // admission checks before their providers are installed.
+            return Err(Error::validation(format!(
+                "active model {}/{} is no longer registered",
+                provider.name(),
+                provider.model_id(),
+            )));
+        }
+        Ok(self.displayed_current_entry(provider))
+    }
+
     fn explicit_key(&self, provider: &str) -> Option<&str> {
         if let Some(bound) = &self.api_key_override_provider {
             return bound
@@ -9495,15 +9653,12 @@ impl ExtensionCompactionModelState {
     /// session keys and configured authorization headers.
     fn refresh_current_key(
         &self,
-        provider: &dyn Provider,
+        provider: &Arc<dyn Provider>,
         options: &mut StreamOptions,
     ) -> Result<()> {
-        let entry = self
-            .registry
-            .as_ref()
-            .and_then(|registry| registry.find(provider.name(), provider.model_id()));
+        let entry = self.current_entry(provider)?;
         Self::refresh_key_from_sources(
-            provider,
+            provider.as_ref(),
             options,
             entry.as_ref(),
             self.auth.as_deref(),
@@ -9613,24 +9768,37 @@ impl ExtensionCompactionModelState {
                 "{operation}: model {provider_id}/{model_id} is no longer registered"
             )));
         }
-        let registration_changed = same_model
-            && (self.active_extension_model
-                || self.registry.as_ref().is_some_and(|registry| {
-                    registry.extension_manages_model(resolved_provider, resolved_model)
-                }))
-            && self.provider_revision != self.active_provider_revision;
+        let configuration_changed = same_model
+            && entry.as_ref().is_some_and(|entry| {
+                self.active_model_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.configuration_changed(&current_provider, entry))
+            });
+        let registration_changed = configuration_changed
+            || (same_model
+                && (self.active_extension_model
+                    || self.registry.as_ref().is_some_and(|registry| {
+                        registry.extension_manages_model(resolved_provider, resolved_model)
+                    }))
+                && self.provider_revision != self.active_provider_revision);
+        // The normal provider hook can itself be the extension awaiting this
+        // request. The summary engine also clears it for ordinary callers.
+        stream_options.before_provider_request = None;
+        if same_model && !registration_changed {
+            let installed = self.current_entry(&current_provider)?;
+            stream_options.thinking_level = stream_options.thinking_level.map(|level| {
+                installed
+                    .as_ref()
+                    .map_or(level, |entry| entry.clamp_thinking_level(level))
+            });
+            self.refresh_current_key(&current_provider, &mut stream_options)?;
+            return Ok((current_provider, stream_options));
+        }
         stream_options.thinking_level = stream_options.thinking_level.map(|level| {
             entry
                 .as_ref()
                 .map_or(level, |entry| entry.clamp_thinking_level(level))
         });
-        // The normal provider hook can itself be the extension awaiting this
-        // request. The summary engine also clears it for ordinary callers.
-        stream_options.before_provider_request = None;
-        if same_model && !registration_changed {
-            self.refresh_current_key(current_provider.as_ref(), &mut stream_options)?;
-            return Ok((current_provider, stream_options));
-        }
 
         let mut entry = entry.ok_or_else(|| {
             Error::validation(format!(
@@ -10023,9 +10191,10 @@ impl ExtensionHostActions for AgentSessionHostActions {
         let mut preparation = crate::compaction::compaction_preparation_from_value(&preparation)?;
 
         let (provider, mut stream_options, credentials, privacy) = {
-            let state = self.ai_completion.lock().map_err(|_| {
+            let mut state = self.ai_completion.lock().map_err(|_| {
                 Error::extension("extension completion host state mutex poisoned".to_string())
             })?;
+            state.refresh_provider_catalog()?;
             (
                 Arc::clone(&state.provider),
                 state.stream_options.clone(),
@@ -10049,7 +10218,7 @@ impl ExtensionHostActions for AgentSessionHostActions {
             })?
             .clone();
         let sanitized = privacy.screen_native_request(&mut preparation, &sanitized)?;
-        credentials.refresh_current_key(provider.as_ref(), &mut stream_options)?;
+        credentials.refresh_current_key(&provider, &mut stream_options)?;
         let response = provider.compact_native(&sanitized, &stream_options).await?;
 
         let (read_files, modified_files) =
@@ -15610,6 +15779,7 @@ mod extensions_integration_tests {
                 budget.clone(),
             ),
             entry: None,
+            admission_error: None,
             auth: Some(auth),
             explicit_key: None,
         };
@@ -16029,7 +16199,7 @@ mod extensions_integration_tests {
         }
         // complete_ai and native compaction share this admission helper.
         let error = state
-            .refresh_current_key(current.as_ref(), &mut cached.clone())
+            .refresh_current_key(&current, &mut cached.clone())
             .unwrap_err();
         assert!(
             error
@@ -16043,6 +16213,7 @@ mod extensions_integration_tests {
                 .registry
                 .as_ref()
                 .and_then(|registry| registry.find(current.name(), current.model_id())),
+            admission_error: None,
             auth: state.auth.as_deref().cloned(),
             explicit_key: None,
         });
@@ -16105,14 +16276,14 @@ mod extensions_integration_tests {
         state.recovery_cli_api_key = Some("must-not-override-bound-provider".to_string());
         assert!(
             state
-                .refresh_current_key(current.as_ref(), &mut cached.clone())
+                .refresh_current_key(&current, &mut cached.clone())
                 .is_err()
         );
         state.api_key_override_provider = None;
         state.api_key_override = None;
         state.recovery_cli_api_key = Some(first.clone());
         state
-            .refresh_current_key(current.as_ref(), &mut cached.clone())
+            .refresh_current_key(&current, &mut cached.clone())
             .unwrap();
 
         state.recovery_cli_api_key = None;
@@ -16122,11 +16293,11 @@ mod extensions_integration_tests {
             "Bearer explicit-header".to_string(),
         );
         state
-            .refresh_current_key(current.as_ref(), &mut header_pinned)
+            .refresh_current_key(&current, &mut header_pinned)
             .unwrap();
         let mut explicitly_injected = cached;
         ExtensionCompactionModelState::default()
-            .refresh_current_key(current.as_ref(), &mut explicitly_injected)
+            .refresh_current_key(&current, &mut explicitly_injected)
             .unwrap();
         assert_eq!(explicitly_injected.api_key.as_deref(), Some(first.as_str()));
     }
@@ -16465,6 +16636,658 @@ mod extensions_integration_tests {
         });
     }
 
+    struct ModelRefreshRequest {
+        path: String,
+        headers: std::collections::HashMap<String, String>,
+        body: Value,
+    }
+
+    fn model_refresh_endpoint() -> (
+        String,
+        std::sync::mpsc::Receiver<ModelRefreshRequest>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("local endpoint");
+        let address = listener.local_addr().expect("local address");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no fixture request");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture accept: {error}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .expect("read timeout");
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let (header_end, content_length) = loop {
+                match socket.read(&mut chunk) {
+                    Ok(0) => panic!("fixture request ended early"),
+                    Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        assert!(Instant::now() < deadline, "incomplete fixture request");
+                        continue;
+                    }
+                    Err(error) => panic!("fixture read: {error}"),
+                }
+                assert!(bytes.len() <= 65_536, "unexpectedly large fixture request");
+                if let Some(header_end) =
+                    bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .expect("content length");
+                    if bytes.len() >= header_end + 4 + content_length {
+                        break (header_end, content_length);
+                    }
+                }
+            };
+            let header_text = String::from_utf8_lossy(&bytes[..header_end]);
+            let request = ModelRefreshRequest {
+                path: header_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .expect("request path")
+                    .to_string(),
+                headers: header_text
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(name, value)| {
+                        (name.to_ascii_lowercase(), value.trim().to_string())
+                    })
+                    .collect(),
+                body: serde_json::from_slice(
+                    &bytes[header_end + 4..header_end + 4 + content_length],
+                )
+                .expect("request JSON"),
+            };
+            sender.send(request).expect("captured request");
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],",
+                "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(response.as_bytes()).expect("fixture response");
+        });
+        (format!("http://{address}"), receiver, server)
+    }
+
+    fn model_refresh_entry(base_url: &str) -> ModelEntry {
+        let mut entry = compaction_override_entry("morse", "catalog-switch", true);
+        entry.model.base_url = format!("{base_url}/old/v1");
+        entry.model.reasoning = true;
+        entry.model.input.push(crate::provider::InputType::Image);
+        entry.api_key = Some("old-catalog-test-key".to_string());
+        entry.headers =
+            std::collections::HashMap::from([("x-route".to_string(), "old".to_string())]);
+        entry.compat = Some(crate::models::CompatConfig {
+            supports_tools: Some(true),
+            supports_reasoning_effort: Some(true),
+            ..Default::default()
+        });
+        entry
+    }
+
+    fn model_refresh_replacement(current: &ModelEntry, base_url: &str) -> ModelEntry {
+        let mut entry = current.clone();
+        entry.model.base_url = format!("{base_url}/new/v1");
+        entry.model.reasoning = false;
+        entry.model.input = vec![crate::provider::InputType::Text];
+        entry.model.context_window = 4096;
+        entry.model.max_tokens = 512;
+        entry.api_key = Some("new-catalog-test-key".to_string());
+        entry.headers =
+            std::collections::HashMap::from([("x-route".to_string(), "new".to_string())]);
+        entry.compat = Some(crate::models::CompatConfig {
+            supports_tools: Some(false),
+            supports_reasoning_effort: Some(false),
+            ..Default::default()
+        });
+        entry
+    }
+
+    fn model_refresh_session(
+        entry: &ModelEntry,
+        provider: Arc<dyn Provider>,
+        path: Option<std::path::PathBuf>,
+    ) -> AgentSession {
+        let mut stored = Session::in_memory();
+        let save_enabled = path.is_some();
+        stored.path = path;
+        stored.set_model_header(
+            Some(entry.model.provider.clone()),
+            Some(entry.model.id.clone()),
+            Some("high".to_string()),
+        );
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::without_builtins(None),
+            AgentConfig {
+                model_accepts_images: entry.model.input.contains(&crate::provider::InputType::Image),
+                stream_options: StreamOptions {
+                    api_key: entry.api_key.clone(),
+                    headers: entry.headers.clone(),
+                    max_tokens: Some(entry.model.max_tokens),
+                    thinking_level: Some(crate::model::ThinkingLevel::High),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut session = AgentSession::new(
+            agent,
+            Arc::new(Mutex::new(stored)),
+            save_enabled,
+            ResolvedCompactionSettings {
+                context_window_tokens: entry.model.context_window,
+                ..Default::default()
+            },
+        );
+        session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry.clone()]));
+        session
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn same_model_catalog_refresh_keeps_routes_credentials_and_capabilities_together() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for (nested_completion, change_route) in [
+                (false, true),
+                (false, false),
+                (true, true),
+                (true, false),
+            ] {
+                let (base_url, received, server) = model_refresh_endpoint();
+                let current = model_refresh_entry(&base_url);
+                let replacement = if change_route {
+                    model_refresh_replacement(&current, &base_url)
+                } else {
+                    // An unchanged endpoint and model row must still rebuild
+                    // when only transport compatibility flags change.
+                    let mut entry = current.clone();
+                    entry.compat = Some(crate::models::CompatConfig {
+                        supports_tools: Some(false),
+                        supports_reasoning_effort: Some(false),
+                        ..Default::default()
+                    });
+                    entry
+                };
+                let provider = crate::providers::create_provider(&current, None).expect("provider");
+                let directory = tempfile::tempdir().expect("session directory");
+                let path = directory.path().join("model-refresh.jsonl");
+                let mut session =
+                    model_refresh_session(&current, provider, Some(path.clone()));
+                let installed = session.agent.provider();
+                session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                    replacement.clone(),
+                ]));
+                assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+                assert_eq!(session.agent.stream_options().api_key, current.api_key);
+                assert_eq!(session.agent.stream_options().headers, current.headers);
+                assert_eq!(
+                    session.agent.stream_options().max_tokens,
+                    Some(current.model.max_tokens),
+                );
+                assert!(session.agent.model_accepts_images());
+                assert_eq!(
+                    session.compaction_settings().context_window_tokens,
+                    current.model.context_window,
+                );
+
+                let (provider, options) = if nested_completion {
+                    let state = session.extension_ai_completion.lock().expect("host state").clone();
+                    let resolved = state
+                        .compaction_models
+                        .resolve_model(
+                            state.provider,
+                            state.stream_options,
+                            Some(("morse", "catalog-switch")),
+                            "pi-ai completion",
+                        )
+                        .expect("nested model refresh");
+                    assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+                    assert_eq!(session.agent.stream_options().api_key, current.api_key);
+                    assert!(!path.exists(), "nested requests do not select the session model");
+                    resolved
+                } else {
+                    session
+                        .set_provider_model("morse", "catalog-switch")
+                        .await
+                        .expect("durable same-model selection");
+                    assert!(path.is_file(), "selection must persist before installation");
+                    assert_eq!(
+                        session.agent.model_accepts_images(),
+                        replacement.model.input.contains(&crate::provider::InputType::Image),
+                    );
+                    assert_eq!(
+                        session.compaction_settings().context_window_tokens,
+                        replacement.model.context_window,
+                    );
+                    (session.agent.provider(), session.agent.stream_options().clone())
+                };
+                assert!(!Arc::ptr_eq(&installed, &provider));
+                assert_eq!(options.api_key, replacement.api_key);
+                assert_eq!(options.headers, replacement.headers);
+                assert_eq!(options.max_tokens, Some(replacement.model.max_tokens));
+                assert_eq!(
+                    options.thinking_level,
+                    Some(replacement.clamp_thinking_level(crate::model::ThinkingLevel::High)),
+                );
+                let context = Context::owned(
+                    None,
+                    vec![user_message("check the selected route")],
+                    vec![ToolDef {
+                        name: "probe".to_string(),
+                        description: "Fixture tool".to_string(),
+                        parameters: json!({"type": "object", "properties": {}}),
+                    }],
+                );
+                let mut stream = provider.stream(&context, &options).await.expect("local stream");
+                while let Some(event) = stream.next().await {
+                    event.expect("local response");
+                }
+                let request = received
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("captured local request");
+                server.join().expect("fixture server");
+                assert_eq!(
+                    request.path,
+                    if change_route { "/new/v1/chat/completions" } else { "/old/v1/chat/completions" },
+                );
+                assert_eq!(
+                    request.headers["authorization"],
+                    format!("Bearer {}", replacement.api_key.as_deref().expect("fixture key")),
+                );
+                assert_eq!(request.headers["x-route"], replacement.headers["x-route"]);
+                assert_eq!(request.body["max_tokens"], replacement.model.max_tokens);
+                assert!(request.body.get("tools").is_none());
+                assert!(request.body.get("reasoning_effort").is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn unchanged_catalog_selection_preserves_an_injected_provider() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+                calls: Arc::new(StdMutex::new(Vec::new())),
+            });
+            let mut entry =
+                compaction_override_entry("capturing-provider", "capture-model", false);
+            entry.model.api = "test-api".to_string();
+            let mut session = model_refresh_session(&entry, provider, None);
+            let installed = session.agent.provider();
+            entry.model.name = "Renamed display label".to_string();
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                entry,
+                compaction_override_entry("unrelated", "new-model", false),
+            ]));
+            session
+                .set_provider_model("capturing-provider", "capture-model")
+                .await
+                .expect("unchanged injected model");
+            assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+            let state = session.extension_ai_completion.lock().expect("host state").clone();
+            let (nested, _) = state
+                .compaction_models
+                .resolve_model(state.provider, state.stream_options, None, "pi-ai completion")
+                .expect("unchanged nested model");
+            assert!(Arc::ptr_eq(&installed, &nested));
+        });
+    }
+
+    #[test]
+    fn failed_same_model_refresh_preserves_the_installed_configuration() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let current = model_refresh_entry("http://127.0.0.1:1");
+            let replacement = model_refresh_replacement(&current, "http://127.0.0.1:2");
+            let provider = crate::providers::create_provider(&current, None).expect("provider");
+            let directory = tempfile::tempdir().expect("session directory");
+            let blocked_path = directory.path().join("blocked.jsonl");
+            std::fs::create_dir(&blocked_path).expect("unwritable session destination");
+            let mut session =
+                model_refresh_session(&current, provider, Some(blocked_path.clone()));
+            let installed = session.agent.provider();
+            let before_header = {
+                let stored = session.session.try_lock().expect("session");
+                serde_json::to_value(&stored.header).expect("header")
+            };
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![replacement]));
+            let error = session
+                .set_provider_model("morse", "catalog-switch")
+                .await
+                .expect_err("failed save must not install any part of the replacement");
+            assert!(error.is_session_persistence(), "{error}");
+            assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+            assert_eq!(
+                session.current_model_entry().expect("installed entry").model.base_url,
+                current.model.base_url,
+            );
+            assert_eq!(session.agent.stream_options().api_key, current.api_key);
+            assert_eq!(session.agent.stream_options().headers, current.headers);
+            assert_eq!(
+                session.agent.stream_options().max_tokens,
+                Some(current.model.max_tokens),
+            );
+            assert_eq!(
+                session.agent.stream_options().thinking_level,
+                Some(crate::model::ThinkingLevel::High),
+            );
+            assert!(session.agent.model_accepts_images());
+            assert_eq!(
+                session.compaction_settings().context_window_tokens,
+                current.model.context_window,
+            );
+            let stored = session.session.try_lock().expect("session");
+            assert_eq!(serde_json::to_value(&stored.header).expect("header"), before_header);
+            assert!(stored.entries.is_empty());
+            assert!(blocked_path.is_dir());
+            assert!(session.ensure_provider_reentry_allowed().is_err());
+        });
+    }
+
+    #[test]
+    fn native_binding_survives_missing_catalog_row_and_reselection() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let (base_url, received, server) = model_refresh_endpoint();
+            let current = model_refresh_entry(&base_url);
+            let replacement = model_refresh_replacement(&current, &base_url);
+            let provider = crate::providers::create_provider(&current, None).expect("provider");
+            let mut session = model_refresh_session(&current, provider, None);
+            let installed = session.agent.provider();
+
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(Vec::new()));
+            session
+                .set_provider_model("morse", "catalog-switch")
+                .await
+                .expect("reselect an omitted native model");
+            assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+            assert_eq!(
+                session.current_model_entry().expect("retained entry").model.base_url,
+                current.model.base_url,
+            );
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                replacement.clone(),
+            ]));
+            assert_eq!(
+                session.current_model_entry().expect("still installed").model.base_url,
+                current.model.base_url,
+            );
+            session
+                .set_provider_model("morse", "catalog-switch")
+                .await
+                .expect("install the reintroduced configuration");
+            let provider = session.agent.provider();
+            assert!(!Arc::ptr_eq(&installed, &provider));
+            let context = Context::owned(
+                None,
+                vec![user_message("check the reintroduced route")],
+                Vec::new(),
+            );
+            let mut stream = provider
+                .stream(&context, session.agent.stream_options())
+                .await
+                .expect("local request");
+            while let Some(event) = stream.next().await {
+                event.expect("local response");
+            }
+            let request = received
+                .recv_timeout(Duration::from_secs(1))
+                .expect("captured request");
+            server.join().expect("fixture server");
+            assert_eq!(request.path, "/new/v1/chat/completions");
+            assert_eq!(request.headers["authorization"], "Bearer new-catalog-test-key");
+            assert_eq!(request.headers["x-route"], "new");
+            assert_eq!(request.body["max_tokens"], replacement.model.max_tokens);
+            assert_eq!(
+                session.current_model_entry().expect("replacement entry").model.base_url,
+                replacement.model.base_url,
+            );
+        });
+    }
+
+    #[test]
+    fn injected_provider_binds_supplied_registry_after_host_refresh() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for refresh_before_registry in [false, true] {
+                let old_provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+                    calls: Arc::new(StdMutex::new(Vec::new())),
+                });
+                let mut old_entry =
+                    compaction_override_entry("capturing-provider", "capture-model", false);
+                old_entry.model.api = "test-api".to_string();
+                let mut session = model_refresh_session(&old_entry, old_provider, None);
+                let injected: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+                    calls: Arc::new(StdMutex::new(Vec::new())),
+                });
+                let mut supplied = old_entry.clone();
+                supplied.model.reasoning = true;
+                supplied.model.max_tokens = 512;
+                supplied.model.context_window = 8192;
+                supplied.api_key = Some("injected-provider-key".to_string());
+                session.agent.set_provider(Arc::clone(&injected));
+                if refresh_before_registry {
+                    session.refresh_extension_completion_host_state();
+                    assert!(session.current_model_entry().is_none());
+                    assert!(
+                        session
+                            .extension_model_catalog()
+                            .current_model_entry()
+                            .expect("display state")
+                            .is_none()
+                    );
+                }
+
+                session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                    supplied.clone(),
+                ]));
+                assert_eq!(session.agent.stream_options().max_tokens, Some(512));
+                let attached = session.current_model_entry().expect("explicit attachment");
+                assert_eq!(attached.model.context_window, 8192);
+                assert!(attached.model.reasoning);
+                session
+                    .set_provider_model("capturing-provider", "capture-model")
+                    .await
+                    .expect("selection must preserve the explicitly injected implementation");
+                assert!(Arc::ptr_eq(&injected, &session.agent.provider()));
+                let state = session.extension_ai_completion.lock().expect("host state").clone();
+                let (nested, options) = state
+                    .compaction_models
+                    .resolve_model(state.provider, state.stream_options, None, "pi-ai completion")
+                    .expect("nested completion uses the attached configuration");
+                assert!(Arc::ptr_eq(&injected, &nested));
+                assert_eq!(options.max_tokens, Some(512));
+                assert_eq!(options.api_key, supplied.api_key);
+            }
+        });
+    }
+
+    #[test]
+    fn automatic_compaction_uses_installed_entry_and_fresh_credentials() {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+            calls: Arc::clone(&calls),
+        });
+        let mut current = compaction_override_entry("capturing-provider", "capture-model", false);
+        current.model.api = "test-api".to_string();
+        current.api_key = Some("installed-inline-key".to_string());
+        let mut replacement = current.clone();
+        replacement.model.base_url = "https://replacement.example.invalid/v1".to_string();
+        replacement.api_key = Some("pending-catalog-key".to_string());
+        let directory = tempfile::tempdir().expect("credential directory");
+        let mut auth = AuthStorage::empty_at(directory.path().join("auth.json"));
+        let mut session = model_refresh_session(&current, provider, None);
+        session.set_auth_storage(auth.clone());
+        session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![replacement]));
+
+        for expected in ["installed-inline-key", "rotated-managed-key"] {
+            if expected == "rotated-managed-key" {
+                auth.set(
+                    "capturing-provider",
+                    crate::auth::AuthCredential::ApiKey {
+                        key: expected.to_string(),
+                    },
+                );
+                session.adopt_auth_storage(auth.clone());
+            }
+            let mut options = session.agent.stream_options().clone();
+            options.api_key = Some("stale-request-key".to_string());
+            session
+                .refresh_compaction_credential(&mut options)
+                .expect("manual compaction credential");
+            assert_eq!(options.api_key.as_deref(), Some(expected));
+            let automatic = session.automatic_compaction_provider();
+            futures::executor::block_on(async {
+                let mut stream = automatic
+                    .stream(&Context::default(), &options)
+                    .await
+                    .expect("automatic compaction request");
+                while let Some(event) = stream.next().await {
+                    event.expect("automatic compaction response");
+                }
+            });
+            assert_eq!(
+                calls
+                    .lock()
+                    .expect("captured requests")
+                    .last()
+                    .expect("request")
+                    .options
+                    .api_key
+                    .as_deref(),
+                Some(expected),
+            );
+            assert_eq!(
+                session.current_model_entry().expect("installed entry").model.base_url,
+                current.model.base_url,
+            );
+        }
+        assert_eq!(calls.lock().expect("captured requests").len(), 2);
+    }
+
+    #[test]
+    fn installed_binding_clears_logged_out_managed_credentials_without_changing_route() {
+        let provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+            calls: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let mut current = compaction_override_entry("capturing-provider", "capture-model", false);
+        current.model.api = "test-api".to_string();
+        current.api_key = Some("old-managed-key".to_string());
+        let mut replacement = current.clone();
+        replacement.model.base_url = "https://replacement.example.invalid/v1".to_string();
+        replacement.api_key = Some("pending-catalog-key".to_string());
+        let directory = tempfile::tempdir().expect("credential directory");
+        let mut previous = AuthStorage::empty_at(directory.path().join("previous.json"));
+        previous.set(
+            "capturing-provider",
+            crate::auth::AuthCredential::ApiKey {
+                key: "old-managed-key".to_string(),
+            },
+        );
+        let mut session = model_refresh_session(&current, provider, None);
+        session.set_auth_storage(previous);
+        session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![replacement]));
+        session.adopt_auth_storage(AuthStorage::empty_at(directory.path().join("logged-out.json")));
+        let retained = session.current_model_entry().expect("installed entry");
+        assert_eq!(retained.model.base_url, current.model.base_url);
+        assert!(retained.api_key.is_none());
+        assert!(session.agent.stream_options().api_key.is_none());
+    }
+
+    #[test]
+    fn thinking_changes_use_installed_capabilities_during_catalog_refresh() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let mut adjustable = model_refresh_entry("http://127.0.0.1:1");
+            adjustable.model.id = "thinking-refresh".to_string();
+            let mut fixed = adjustable.clone();
+            fixed.compat = Some(crate::models::CompatConfig {
+                supports_reasoning_effort: Some(false),
+                reasoning_required: Some(true),
+                thinking_level_map: Some(
+                    [
+                        crate::model::ThinkingLevel::Off,
+                        crate::model::ThinkingLevel::Minimal,
+                        crate::model::ThinkingLevel::Low,
+                        crate::model::ThinkingLevel::Medium,
+                        crate::model::ThinkingLevel::High,
+                        crate::model::ThinkingLevel::XHigh,
+                        crate::model::ThinkingLevel::Max,
+                    ]
+                    .into_iter()
+                    .map(|level| (level.to_string(), None))
+                    .collect(),
+                ),
+                ..Default::default()
+            });
+            let mut non_reasoning = adjustable.clone();
+            non_reasoning.model.reasoning = false;
+            for (current, pending, rejects) in [
+                (&fixed, &adjustable, true),
+                (&adjustable, &fixed, false),
+                (&adjustable, &non_reasoning, false),
+            ] {
+                let provider = crate::providers::create_provider(current, None).expect("provider");
+                let mut session = model_refresh_session(current, provider, None);
+                session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                    pending.clone(),
+                ]));
+                let result = session
+                    .set_thinking_level(crate::model::ThinkingLevel::Low)
+                    .await;
+                if rejects {
+                    assert!(
+                        result
+                            .expect_err("installed fixed reasoning must reject the change")
+                            .to_string()
+                            .contains("does not support an adjustable thinking level")
+                    );
+                    assert_eq!(
+                        session.agent.stream_options().thinking_level,
+                        Some(crate::model::ThinkingLevel::High),
+                    );
+                    assert!(session.session.try_lock().expect("session").entries.is_empty());
+                } else {
+                    result.expect("installed adjustable reasoning remains adjustable");
+                    assert_eq!(
+                        session.agent.stream_options().thinking_level,
+                        Some(crate::model::ThinkingLevel::Low),
+                    );
+                }
+            }
+        });
+    }
+
     #[test]
     fn set_model_registry_materializes_extension_ai_models_lazily() {
         let runtime = RuntimeBuilder::current_thread()
@@ -16588,6 +17411,162 @@ mod extensions_integration_tests {
                 .expect("scripted native response") // ubs:ignore[rust.ownership.unwrap-expect] -- Fixture response ownership must remain intact.
                 .clone())
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_compaction_keeps_installed_credentials_and_rejects_retired_extensions() {
+        asupersync::test_utils::run_test(|| async {
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let provider: Arc<dyn Provider> = Arc::new(NativePrivacyCapture {
+                requests: Arc::clone(&requests),
+                response: Arc::new(StdMutex::new(json!({"output": [{
+                    "type": "compaction", "id": "bound-window", "encrypted_content": "opaque-data"
+                }]}))),
+            });
+            let mut current =
+                compaction_override_entry("native-privacy", "native-model", false);
+            current.model.api = "openai-responses".to_string();
+            current.api_key = Some("auth-kept".to_string());
+            let mut replacement = current.clone();
+            replacement.model.base_url = "https://replacement.example.invalid/v1".to_string();
+            replacement.api_key = Some("must-not-reach-installed-provider".to_string());
+            let directory = tempfile::tempdir().expect("credential directory");
+            let auth = AuthStorage::empty_at(directory.path().join("auth.json"));
+            let mut session = model_refresh_session(&current, provider, None);
+            session.set_auth_storage(auth.clone());
+            // Native extension hosts retain their own admission snapshot.
+            session
+                .extension_ai_completion
+                .lock()
+                .expect("host state")
+                .compaction_models
+                .auth = Some(Arc::new(auth));
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                replacement.clone(),
+            ]));
+            let actions = AgentSessionHostActions {
+                session: Arc::clone(&session.session),
+                injected: Arc::new(StdMutex::new(ExtensionInjectedQueue::default())),
+                is_streaming: Arc::new(AtomicBool::new(false)),
+                is_turn_active: Arc::new(AtomicBool::new(false)),
+                pending_idle_actions: Arc::new(StdMutex::new(VecDeque::new())),
+                ai_completion: Arc::clone(&session.extension_ai_completion),
+                provider_admission: session.provider_admission_gate(),
+                session_action_admission: session.session_action_admission_gate(),
+            };
+            let preparation = compaction::compaction_preparation_to_value(
+                &compaction::CompactionPreparation {
+                    first_kept_entry_id: "bound-anchor".to_string(),
+                    messages_to_summarize: Vec::new(),
+                    turn_prefix_messages: Vec::new(),
+                    is_split_turn: false,
+                    tokens_before: 100,
+                    retained_tokens: None,
+                    previous_summary: None,
+                    file_ops: compaction::FileOperations::default(),
+                    settings: ResolvedCompactionSettings::default(),
+                },
+            );
+            let request = json!({"model": "native-model", "input": []});
+            let result = actions
+                .compact_session_native(preparation.clone(), request.clone())
+                .await
+                .expect("installed native route keeps its own credential");
+            assert_eq!(result["firstKeptEntryId"], "bound-anchor");
+            assert_eq!(requests.lock().expect("native requests").len(), 1);
+
+            // A retired extension is different from an omitted native row:
+            // retaining its display metadata cannot authorize another request.
+            let mut registry = ModelRegistry::from_entries_for_tests(Vec::new());
+            registry
+                .merge_extension_registry(
+                    &[crate::models::ExtensionProviderBinding {
+                        provider: "native-privacy".to_string(),
+                        oauth_config: None,
+                    }],
+                    vec![replacement],
+                )
+                .expect("register extension row");
+            session.set_model_registry(registry.clone());
+            assert_eq!(
+                session.current_model_entry().expect("still registered").api_key,
+                current.api_key,
+                "live replacement credentials stay with the pending provider configuration",
+            );
+            registry
+                .merge_extension_registry(&[], Vec::new())
+                .expect("retire extension row");
+            session.set_model_registry(registry);
+            assert!(session.current_model_entry().is_none());
+            assert_eq!(
+                session
+                    .extension_model_catalog()
+                    .current_model_entry()
+                    .expect("display snapshot")
+                    .expect("installed display metadata")
+                    .model.base_url,
+                current.model.base_url,
+            );
+            assert!(
+                session
+                    .set_provider_model("native-privacy", "native-model")
+                    .await
+                    .is_err()
+            );
+            let error = actions
+                .compact_session_native(preparation.clone(), request.clone())
+                .await
+                .expect_err("retired native extension must not dispatch");
+            assert!(error.to_string().contains("no longer registered"));
+            let automatic = session.automatic_compaction_provider();
+            let error = automatic
+                .stream(&Context::default(), session.agent.stream_options())
+                .await
+                .err()
+                .expect("automatic provider must also reject retirement");
+            assert!(error.to_string().contains("no longer registered"));
+
+            // Retirement can restore an independently configured host row.
+            // Its presence and key still cannot authorize the old extension.
+            let mut restored = current.clone();
+            restored.model.base_url = "https://restored-host.example.invalid/v1".to_string();
+            restored.api_key = Some("restored-host-key".to_string());
+            let mut registry =
+                ModelRegistry::from_entries_for_tests(vec![restored.clone()]);
+            registry
+                .merge_extension_registry(
+                    &[crate::models::ExtensionProviderBinding {
+                        provider: "native-privacy".to_string(),
+                        oauth_config: None,
+                    }],
+                    vec![current.clone()],
+                )
+                .expect("overlay the host row");
+            session.set_model_registry(registry.clone());
+            registry
+                .merge_extension_registry(&[], Vec::new())
+                .expect("retire overlay and restore host row");
+            assert_eq!(
+                registry.find("native-privacy", "native-model").expect("restored host").api_key,
+                restored.api_key,
+            );
+            session.set_model_registry(registry);
+            assert!(session.current_model_entry().is_none());
+            let error = actions
+                .compact_session_native(preparation, request)
+                .await
+                .expect_err("a restored host row must not authorize the old native extension");
+            assert!(error.to_string().contains("no longer registered"));
+            let automatic = session.automatic_compaction_provider();
+            let error = automatic
+                .stream(&Context::default(), session.agent.stream_options())
+                .await
+                .err()
+                .expect("a restored host row must not authorize automatic compaction");
+            assert!(error.to_string().contains("no longer registered"));
+            assert_eq!(requests.lock().expect("native requests").len(), 1);
+        });
     }
 
     #[test]
@@ -24213,7 +25192,21 @@ impl AgentSession {
             .snapshot()
             .set_media_model_registry(&self.media_auth_owner, Some(&registry));
         let provider = self.agent.provider();
-        let entry = registry.find(provider.name(), provider.model_id());
+        let catalog_entry = registry.find(provider.name(), provider.model_id());
+        let entry = if let Ok(mut state) = self.extension_ai_completion.lock() {
+            state
+                .compaction_models
+                .bind_active_model(&provider, catalog_entry.as_ref())
+        } else {
+            // Selection fails closed if this state is poisoned. Preserve the
+            // current row here rather than partly adopting a replacement.
+            self.model_registry
+                .as_ref()
+                .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+        };
+        // A registry refresh advertises candidates, not a completed model
+        // selection. Keep live request/keyword metadata with the old provider
+        // until the selection's persistence transaction succeeds.
         if let Some(entry) = &entry {
             self.agent.set_keyword_model(entry);
             self.agent.stream_options_mut().max_tokens =
@@ -24285,6 +25278,21 @@ impl AgentSession {
     pub(crate) fn adopt_auth_storage(&mut self, mut auth: AuthStorage) {
         self.scope_auth_storage(&mut auth);
         let previous = self.auth_storage.clone();
+        let provider = self.agent.provider();
+        if let Ok(mut state) = self.extension_ai_completion.lock()
+            && let Some(binding) = state.compaction_models.active_model_binding.as_mut()
+            && binding.confirmed
+            && binding.matches_provider(&provider)
+        {
+            // Credential rotation is independent of endpoint/capability
+            // selection. Clear logged-out managed keys without adopting a
+            // pending catalog replacement's configuration.
+            crate::models::refresh_entries_stored_credentials(
+                std::slice::from_mut(&mut binding.entry),
+                previous.as_ref(),
+                &auth,
+            );
+        }
         if let Some(registry_arc) = self.model_registry.clone() {
             let mut updated = (*registry_arc).clone();
             updated.refresh_stored_credentials(previous.as_ref(), &auth);
@@ -24330,7 +25338,7 @@ impl AgentSession {
             return Ok(());
         };
         crate::auth::report_provider_rate_limit(provider, key);
-        let entry = self.current_model_entry();
+        let entry = self.current_model_entry_checked()?;
         let fresh = entry.as_ref().map_or_else(
             || {
                 auth.resolve_api_key_status(provider, None)
@@ -24454,6 +25462,7 @@ impl AgentSession {
             .clone();
         let provider = self.agent.provider();
         if !Arc::ptr_eq(&state.provider, &provider) {
+            let _ = state.compaction_models.bind_active_model(&provider, None);
             state.compaction_models.active_extension_model = state
                 .compaction_models
                 .registry
@@ -24544,12 +25553,23 @@ impl AgentSession {
     }
 
     pub fn refresh_extension_completion_host_state(&self) {
+        self.refresh_extension_completion_host_state_with_entry(None);
+    }
+
+    /// Frontends that install a provider themselves call this only after the
+    /// selected row and session metadata have been durably installed.
+    pub(crate) fn bind_current_model_entry(&self, entry: &ModelEntry) {
+        self.refresh_extension_completion_host_state_with_entry(Some(entry));
+    }
+
+    fn refresh_extension_completion_host_state_with_entry(&self, entry: Option<&ModelEntry>) {
         let Ok(mut state) = self.extension_ai_completion.lock() else {
             tracing::error!("extension completion host state mutex poisoned; keeping stale state");
             return;
         };
         let provider = self.agent.provider();
         if !Arc::ptr_eq(&state.provider, &provider) {
+            let _ = state.compaction_models.bind_active_model(&provider, None);
             // Some frontends construct and install providers themselves.
             // Never mark that instance as matching a newer catalog generation
             // merely because its provider/model IDs happen to be unchanged.
@@ -24561,6 +25581,13 @@ impl AgentSession {
                     registry.extension_provider_was_registered(provider.name())
                 });
             state.compaction_models.active_provider_revision = None;
+        }
+        if let Some(entry) = entry
+            && entry.model.provider == provider.name()
+            && entry.model.id == provider.model_id()
+        {
+            state.compaction_models.active_model_binding =
+                Some(ActiveModelBinding::new(&provider, entry.clone()));
         }
         state.provider = provider;
         state.stream_options = self.agent.stream_options().clone();
@@ -24770,8 +25797,18 @@ impl AgentSession {
         let extension_model = registry.as_ref().is_some_and(|registry| {
             registry.extension_manages_model(&canonical_provider_id, &canonical_model_id)
         });
-        let registration_changed = (extension_model || active_extension_model)
-            && extension_revision != active_provider_revision;
+        let configuration_changed = already_active
+            && self
+                .extension_ai_completion
+                .lock()
+                .map_err(|_| Error::session("setModel: the live model configuration is unavailable"))?
+                .compaction_models
+                .active_model_binding
+                .as_ref()
+                .is_some_and(|binding| binding.configuration_changed(&active_provider, &entry));
+        let registration_changed = configuration_changed
+            || ((extension_model || active_extension_model)
+                && extension_revision != active_provider_revision);
         let requires_credential = model_requires_configured_credential(&entry);
         let resolved_key = self.resolve_stream_api_key_for_model(&entry)?.or_else(|| {
             (already_active && !registration_changed && requires_credential)
@@ -24862,8 +25899,8 @@ impl AgentSession {
             self.agent.set_provider(provider);
         }
 
-        if let Some(entry) = entry {
-            self.agent.set_keyword_model(&entry);
+        if let Some(entry) = entry.as_ref() {
+            self.agent.set_keyword_model(entry);
             self.agent.set_tool_call_dialect(entry.tool_call_dialect());
             self.agent.set_model_accepts_images(
                 entry
@@ -24902,6 +25939,20 @@ impl AgentSession {
         self.model_registry = registry;
         self.refresh_extension_completion_host_state();
         if let Ok(mut state) = self.extension_ai_completion.lock() {
+            let provider = self.agent.provider();
+            if let Some(entry) = entry {
+                state.compaction_models.active_model_binding =
+                    Some(ActiveModelBinding::new(&provider, entry));
+            } else if state
+                .compaction_models
+                .active_model_binding
+                .as_ref()
+                .is_some_and(|binding| !binding.matches_provider(&provider))
+            {
+                state.compaction_models.active_model_binding = None;
+            }
+            // Re-selecting an active native model absent from discovery keeps
+            // its installed snapshot until an actual replacement is committed.
             state.compaction_models.active_extension_model = extension_model;
             state.compaction_models.active_provider_revision = extension_revision;
         }
@@ -25407,8 +26458,7 @@ impl AgentSession {
                     (provider.name().to_string(), provider.model_id().to_string())
                 });
         if self
-            .model_registry_snapshot()?
-            .and_then(|registry| registry.find(&provider_id, &model_id))
+            .model_entry_for_runtime_identity(&provider_id, &model_id)?
             .is_some_and(|entry| entry.has_fixed_reasoning())
         {
             return Err(Error::validation(
@@ -25461,19 +26511,40 @@ impl AgentSession {
         Ok(())
     }
 
-    /// The catalog entry for the model this session is currently running.
+    /// The configuration attached to the provider this session is running.
     ///
-    /// `None` when no registry was installed or the running model is not in
-    /// it — an extension-registered or ad-hoc model, say. Callers that need a
-    /// model's declared capabilities (thinking levels, context window) should
-    /// resolve through here rather than re-deriving them, so a session that
-    /// cannot be resolved degrades the same way everywhere.
+    /// Native metadata remains with its installed provider through catalog
+    /// refreshes and temporary discovery omissions. Unconfirmed injected
+    /// providers and retired extension registrations have no usable entry.
     pub fn current_model_entry(&self) -> Option<ModelEntry> {
+        self.current_model_entry_checked().ok().flatten()
+    }
+
+    fn current_model_entry_checked(&self) -> Result<Option<ModelEntry>> {
+        // Refresh extension retirement/generation state before consulting the
+        // binding. Display-only catalog snapshots cannot authorize requests.
+        let _ = self.model_registry_snapshot()?;
+        let state = self
+            .extension_ai_completion
+            .lock()
+            .map_err(|_| Error::session("the live model configuration is unavailable"))?;
+        state.compaction_models.current_entry(&self.agent.provider())
+    }
+
+    fn model_entry_for_runtime_identity(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<Option<ModelEntry>> {
         let provider = self.agent.provider();
-        self.model_registry_snapshot()
-            .ok()
-            .flatten()
-            .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+        if provider.name().eq_ignore_ascii_case(provider_id)
+            && provider.model_id().eq_ignore_ascii_case(model_id)
+        {
+            return self.current_model_entry_checked();
+        }
+        Ok(self
+            .model_registry_snapshot()?
+            .and_then(|registry| registry.find(provider_id, model_id)))
     }
 
     pub(crate) fn clamp_thinking_level_for_model(
@@ -25482,10 +26553,9 @@ impl AgentSession {
         model_id: &str,
         level: crate::model::ThinkingLevel,
     ) -> crate::model::ThinkingLevel {
-        self.model_registry_snapshot()
+        self.model_entry_for_runtime_identity(provider_id, model_id)
             .ok()
             .flatten()
-            .and_then(|registry| registry.find(provider_id, model_id))
             .map_or(level, |entry| entry.clamp_thinking_level(level))
     }
 
@@ -25540,7 +26610,7 @@ impl AgentSession {
 
     pub(crate) fn refresh_compaction_credential(&self, options: &mut StreamOptions) -> Result<()> {
         let provider = self.agent.provider();
-        let entry = self.current_model_entry();
+        let entry = self.current_model_entry_checked()?;
         ExtensionCompactionModelState::refresh_key_from_sources(
             provider.as_ref(),
             options,
@@ -25555,9 +26625,14 @@ impl AgentSession {
         let explicit_key = self
             .recovery_api_key_override(provider.name(), None)
             .map(str::to_string);
+        let (entry, admission_error) = match self.current_model_entry_checked() {
+            Ok(entry) => (entry, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Arc::new(AutomaticCompactionProvider {
             inner: provider,
-            entry: self.current_model_entry(),
+            entry,
+            admission_error,
             auth: self.auth_storage.clone(),
             explicit_key,
         })

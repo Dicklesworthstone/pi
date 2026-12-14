@@ -80,13 +80,16 @@ Inference requests still resolve the current account's credential, while only
 the opt-in saved model list can remain stale. Hand-authored `models.json` remains
 authoritative.
 
-Each generated model row contains its `id` and may contain `reasoningLevels`, a
-non-empty list of at most seven distinct canonical thinking tiers. Discovery
-reads `supported_reasoning_levels` from the model row or its `metadata` object
-(metadata takes precedence), accepting tier strings or objects with an `effort`
-string. `none` becomes `off`; unknown values are ignored. Empty, malformed,
-unknown-only, or oversized advertisements leave existing capabilities unchanged.
-Conflicting advertisements for the same normalized model ID are also ignored.
+Each generated model row contains its `id` and may contain `reasoningLevels`,
+normally a non-empty list of at most seven distinct canonical thinking tiers.
+Discovery reads `supported_reasoning_levels` from the model row or its `metadata`
+object (metadata takes precedence), accepting tier strings or objects with an
+`effort` string. `none` becomes `off`; unknown values are ignored. Empty, malformed,
+unknown-only, or oversized advertisements leave existing capabilities unchanged
+for these providers. Morse's explicit empty effort list has a separate meaning:
+fixed reasoning is saved as an empty `reasoningLevels` with
+`reasoningRequired: true`; a nonreasoning model is saved with only `off`. Conflicting advertisements
+for the same normalized model ID are ignored.
 
 Usable tiers update thinking choices and request encoding while preserving
 bundled context limits, pricing, input types, and other model metadata. Unsupported
@@ -358,9 +361,18 @@ do not raise it above the preset's 16,384 tokens: Morse reserves credit for the
 requested output budget. Set a model's `maxTokens` explicitly in `models.json`
 to opt into a larger budget supported by that model and route.
 
-Thinking `off` sends `reasoning_effort: "none"` to Morse; omitting this field
-would select the model's default. Assistant reasoning is retained across tool
-continuations only when it belongs to the same provider, API, and model.
+An explicit empty `reasoning_efforts` list with `always_reasons: true` means the
+model always reasons and has no adjustable effort. Pi shows `fixed (always on)`
+in thinking commands and `fixed` in terminal badges, omits `reasoning_effort`,
+and rejects attempts to change or disable that reasoning. An empty list without
+`always_reasons: true` identifies a nonreasoning model. Missing or malformed
+metadata leaves existing capabilities unchanged.
+[Morse reasoning capabilities](https://trymorse.ai/inference/docs/api/models)
+
+For models that advertise `none` as a selectable effort, thinking `off` sends
+`reasoning_effort: "none"`; omitting the field would select the model's default.
+Assistant reasoning is retained across tool continuations only when it belongs
+to the same provider, API, and model, including models with fixed reasoning.
 
 ## Bundled Provider Registry
 

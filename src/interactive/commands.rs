@@ -1727,6 +1727,12 @@ impl PiApp {
             .session()
             .current_model_entry()
             .unwrap_or_else(|| self.model_entry.clone());
+        if thinking_only.is_some() && previous.has_fixed_reasoning() {
+            return Err(
+                "This model uses fixed reasoning (always on); its effort cannot be changed"
+                    .to_string(),
+            );
+        }
         let next = next.cloned().unwrap_or_else(|| previous.clone());
         if thinking_only.is_none() {
             agent
@@ -2489,12 +2495,16 @@ impl PiApp {
             |p| p.display().to_string(),
         );
         let name = session.get_name().unwrap_or_else(|| "-".to_string());
-        let thinking = session
-            .header
-            .thinking_level
-            .as_deref()
-            .unwrap_or("off")
-            .to_string();
+        let thinking = if self.model_entry.has_fixed_reasoning() {
+            "fixed (always on)".to_string()
+        } else {
+            session
+                .header
+                .thinking_level
+                .as_deref()
+                .unwrap_or("off")
+                .to_string()
+        };
 
         let message_count = session
             .entries_for_current_path()
@@ -2858,8 +2868,13 @@ impl PiApp {
                     self.autocomplete.close();
                     self.message_render_cache.clear();
 
+                    let thinking_label = if self.model_entry.has_fixed_reasoning() {
+                        "fixed (always on)".to_string()
+                    } else {
+                        reset_thinking.to_string()
+                    };
                     self.status_message = Some(format!(
-                        "Started new session\nModel set to {}\nThinking level: {reset_thinking}",
+                        "Started new session\nModel set to {}\nThinking level: {thinking_label}",
                         self.model
                     ));
                     self.scroll_to_bottom();
@@ -2899,6 +2914,11 @@ impl PiApp {
                 let model_id = self.model_entry.model.id.clone();
                 let model_label = self.model.clone();
                 let reset_thinking = self.new_session_thinking_level();
+                let thinking_label = if self.model_entry.has_fixed_reasoning() {
+                    "fixed (always on)".to_string()
+                } else {
+                    reset_thinking.to_string()
+                };
                 let event_tx = self.event_tx.clone();
                 let session = Arc::clone(&self.session);
                 let agent = Arc::clone(&self.agent);
@@ -2980,7 +3000,7 @@ impl PiApp {
                             messages: Vec::new(),
                             usage: Usage::default(),
                             status: Some(format!(
-                                "Started new session\nModel set to {model_label}\nThinking level: {reset_thinking}"
+                                "Started new session\nModel set to {model_label}\nThinking level: {thinking_label}"
                             )),
                         },
                     )
@@ -4812,12 +4832,15 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
             .is_some_and(|(parsed, _)| parsed == SlashCommand::Thinking);
         let value = args.trim();
         if value.is_empty() {
-            let current = self
-                .session
-                .try_lock()
-                .ok()
-                .and_then(|guard| guard.header.thinking_level.clone())
-                .unwrap_or_else(|| ThinkingLevel::Off.to_string());
+            let current = if self.model_entry.has_fixed_reasoning() {
+                "fixed (always on)".to_string()
+            } else {
+                self.session
+                    .try_lock()
+                    .ok()
+                    .and_then(|guard| guard.header.thinking_level.clone())
+                    .unwrap_or_else(|| ThinkingLevel::Off.to_string())
+            };
             if clear_command_input {
                 self.input.reset();
             }

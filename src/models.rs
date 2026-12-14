@@ -341,10 +341,34 @@ impl ModelEntry {
         provider_is_deepseek || base_is_deepseek
     }
 
+    /// Whether Morse advertises always-on reasoning without configurable effort.
+    ///
+    /// Keep this distinct from providers that disable OpenAI-style effort while
+    /// using another reasoning dialect. The complete null map is the generated
+    /// catalog's explicit absence of selectable effort levels.
+    pub fn has_fixed_reasoning(&self) -> bool {
+        canonical_provider_id(&self.model.provider) == Some("morse")
+            && self.model.reasoning
+            && self.compat.as_ref().is_some_and(|compat| {
+                compat.supports_reasoning_effort == Some(false)
+                    && compat.reasoning_required == Some(true)
+                    && compat.thinking_level_map.as_ref().is_some_and(|map| {
+                        map.len() == 7
+                            && ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                                .into_iter()
+                                .all(|level| matches!(map.get(level), Some(None)))
+                    })
+            })
+    }
+
     /// Return the thinking levels that should be exposed for this model.
+    /// Fixed reasoning models have no selectable effort levels.
     pub fn available_thinking_levels(&self) -> Vec<crate::model::ThinkingLevel> {
         use crate::model::ThinkingLevel;
 
+        if self.has_fixed_reasoning() {
+            return Vec::new();
+        }
         if !self.model.reasoning {
             return vec![ThinkingLevel::Off];
         }
@@ -381,7 +405,9 @@ impl ModelEntry {
 
     /// Clamp a requested thinking level to the model's capabilities.
     ///
-    /// Non-reasoning models always return `Off`. Models without max support
+    /// Non-reasoning models always return `Off`. Fixed reasoning models also
+    /// use `Off` internally to request no effort parameter, without disabling
+    /// their mandatory reasoning. Models without max support
     /// downgrade `Max` to `XHigh` (or `High` if xhigh is also unsupported);
     /// models without xhigh support downgrade `XHigh` to `High`. Explicit
     /// null mappings remove unsupported tiers. An advertised alias to a stable
@@ -4207,7 +4233,11 @@ fn apply_fetched_models(
             if let Some(levels) = &discovered.thinking_level_map {
                 let compat = entry.compat.get_or_insert_with(CompatConfig::default);
                 compat.thinking_level_map = Some(levels.clone());
-                compat.supports_reasoning_effort = Some(true);
+                compat.supports_reasoning_effort = discovered
+                    .compat
+                    .as_ref()
+                    .and_then(|metadata| metadata.supports_reasoning_effort)
+                    .or(Some(true));
                 compat.reasoning_effort_map = discovered
                     .compat
                     .as_ref()
@@ -4329,8 +4359,19 @@ fn apply_custom_models_with_provider_headers(
                 if provider_cfg.compat.is_some() {
                     // Field by field, as `modelOverrides` does: an unrelated
                     // provider setting must not erase discovered reasoning tiers.
+                    let replace_fixed_reasoning = entry.has_fixed_reasoning()
+                        && provider_cfg.compat.as_ref().is_some_and(|compat| {
+                            compat.thinking_level_map.is_some()
+                                && compat.supports_reasoning_effort.is_none()
+                        });
                     entry.compat =
                         merge_compat(entry.compat.as_ref(), provider_cfg.compat.as_ref());
+                    if replace_fixed_reasoning {
+                        entry
+                            .compat
+                            .get_or_insert_with(CompatConfig::default)
+                            .supports_reasoning_effort = Some(true);
+                    }
                 }
                 if provider_cfg.auth_header.is_some() {
                     entry.auth_header = auth_header;
@@ -4600,7 +4641,15 @@ fn apply_model_override_patches(
             provider_matches(&entry.model.provider)
                 && entry.model.id.eq_ignore_ascii_case(&model_id)
         }) {
-            apply_model_override(entry, override_cfg, base_dir);
+            apply_model_override(
+                entry,
+                override_cfg,
+                provider_cfg
+                    .compat
+                    .as_ref()
+                    .and_then(|compat| compat.supports_reasoning_effort),
+                base_dir,
+            );
         }
     }
 }
@@ -4611,8 +4660,21 @@ fn apply_model_override_patches(
 fn apply_model_override(
     entry: &mut ModelEntry,
     override_cfg: &ModelOverrideConfig,
+    provider_supports_reasoning_effort: Option<bool>,
     base_dir: Option<&Path>,
 ) {
+    let replace_fixed_reasoning = entry.has_fixed_reasoning()
+        && (override_cfg.thinking_level_map.is_some()
+            || override_cfg
+                .compat
+                .as_ref()
+                .is_some_and(|compat| compat.thinking_level_map.is_some()))
+        && override_cfg
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.supports_reasoning_effort)
+            .or(provider_supports_reasoning_effort)
+            != Some(false);
     if let Some(name) = &override_cfg.name {
         entry.model.name.clone_from(name);
     }
@@ -4669,6 +4731,12 @@ fn apply_model_override(
             .thinking_level_map
             .get_or_insert_with(HashMap::new)
             .extend(map);
+    }
+    if replace_fixed_reasoning {
+        entry
+            .compat
+            .get_or_insert_with(CompatConfig::default)
+            .supports_reasoning_effort = Some(true);
     }
     if let Some(dialect) = override_cfg.dialect {
         entry
@@ -5718,6 +5786,11 @@ fn load_fetched_models_config(
             .models
             .into_iter()
             .map(|model| {
+                let fixed_reasoning = model
+                    .reasoning_levels
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+                    && model.reasoning_required == Some(true);
                 let capabilities = model.capabilities.unwrap_or_default();
                 ModelConfig {
                     input: capabilities.input.map(|input| {
@@ -5732,9 +5805,10 @@ fn load_fetched_models_config(
                     }),
                     service_tiers: model.service_tiers,
                     reasoning: model.reasoning_levels.as_ref().map(|levels| {
-                        levels
-                            .iter()
-                            .any(|level| *level != crate::model::ThinkingLevel::Off)
+                        fixed_reasoning
+                            || levels
+                                .iter()
+                                .any(|level| *level != crate::model::ThinkingLevel::Off)
                     }),
                     thinking_level_map: model
                         .reasoning_levels
@@ -5742,6 +5816,10 @@ fn load_fetched_models_config(
                         .map(|levels| fetched_thinking_level_map(levels, model.reasoning_required)),
                     compat: Some(CompatConfig {
                         supports_tools: capabilities.supports_tools,
+                        supports_reasoning_effort: model
+                            .reasoning_levels
+                            .as_ref()
+                            .map(|_| !fixed_reasoning),
                         reasoning_effort_map: model.reasoning_effort_map,
                         reasoning_required: model.reasoning_required,
                         ..CompatConfig::default()
@@ -5917,9 +5995,13 @@ pub(crate) fn validate_persisted_fetched_catalog(
                 ));
             }
             if let Some(levels) = &model.reasoning_levels {
-                if levels.is_empty() || levels.len() > 7 {
+                let fixed_reasoning = canonical_provider_id(provider) == Some("morse")
+                    && levels.is_empty()
+                    && model.reasoning_required == Some(true)
+                    && model.reasoning_effort_map.is_none();
+                if (levels.is_empty() && !fixed_reasoning) || levels.len() > 7 {
                     return Err(Error::config(
-                        "Generated model reasoning levels must contain one to seven tiers",
+                        "Generated model reasoning levels need one to seven tiers, or fixed Morse reasoning",
                     ));
                 }
                 if levels
@@ -5932,6 +6014,7 @@ pub(crate) fn validate_persisted_fetched_catalog(
                     ));
                 }
                 if model.reasoning_required == Some(true)
+                    && !fixed_reasoning
                     && !levels
                         .iter()
                         .any(|level| *level != crate::model::ThinkingLevel::Off)
@@ -6508,7 +6591,7 @@ mod tests {
             "input": ["audio", "text", "AUDIO"],
             "cost": {"input": 2.5, "output": 10, "cacheRead": 0, "cacheWrite": 0, "audio": {"input": 32}}
         })).unwrap();
-        apply_model_override(&mut entries[0], &patch, None);
+        apply_model_override(&mut entries[0], &patch, None, None);
         assert_eq!(entries[0].model.input, [InputType::Audio, InputType::Text]);
         assert_eq!(
             entries[0].model.cost.audio.as_ref().unwrap().input,
@@ -9324,6 +9407,49 @@ mod tests {
     }
 
     #[test]
+    fn generated_fixed_reasoning_requires_explicit_morse_metadata() {
+        let catalog = |provider: &str, row: serde_json::Value| {
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA,
+                "providers": {provider: {
+                    "routeFingerprint": format!("sha256:{}", "0".repeat(64)),
+                    "fetchedAtUnixMs": 1,
+                    "models": [row]
+                }}
+            })
+            .to_string()
+        };
+        let fixed = serde_json::json!({
+            "id":"fixed", "reasoningLevels":[], "reasoningRequired":true
+        });
+        let parsed = parse_persisted_fetched_catalog(&catalog("morse", fixed.clone()))
+            .expect("Morse fixed reasoning is an explicit capability");
+        let model = &parsed.providers["morse"].models[0];
+        assert_eq!(model.reasoning_levels, Some(Vec::new()));
+        assert_eq!(model.reasoning_required, Some(true));
+        assert!(model.reasoning_effort_map.is_none());
+
+        for provider in ["openai", "anthropic", "relay"] {
+            assert!(
+                parse_persisted_fetched_catalog(&catalog(provider, fixed.clone())).is_err(),
+                "empty ladders keep their existing meaning outside Morse: {provider}"
+            );
+        }
+        for row in [
+            serde_json::json!({"id":"fixed","reasoningLevels":[]}),
+            serde_json::json!({"id":"fixed","reasoningLevels":[],"reasoningRequired":false}),
+            serde_json::json!({"id":"fixed","reasoningLevels":[],"reasoningRequired":true,"reasoningEffortMap":{}}),
+            serde_json::json!({"id":"fixed","reasoningLevels":[],"reasoningRequired":true,"reasoningEffortMap":{"high":"high"}}),
+            serde_json::json!({"id":"fixed","reasoningLevels":["off"],"reasoningRequired":true}),
+        ] {
+            assert!(
+                parse_persisted_fetched_catalog(&catalog("morse", row.clone())).is_err(),
+                "incomplete or contradictory fixed reasoning must be rejected: {row}"
+            );
+        }
+    }
+
+    #[test]
     fn generated_model_capabilities_are_bounded_and_cannot_supply_config() {
         let catalog = |capabilities: serde_json::Value| {
             serde_json::json!({
@@ -10403,6 +10529,60 @@ mod tests {
         use crate::model::ThinkingLevel;
         let entry = make_model_entry("gpt-4o-mini", false);
         assert_eq!(entry.available_thinking_levels(), vec![ThinkingLevel::Off]);
+    }
+
+    #[test]
+    fn fixed_morse_reasoning_has_no_selectable_effort_or_fake_enabled_tier() {
+        use crate::model::ThinkingLevel;
+
+        let mut entry = make_model_entry_with_provider(
+            "amazon/ergo-1.0",
+            true,
+            "morse",
+            "https://inference.trymorse.ai/v1",
+        );
+        entry.compat = Some(CompatConfig {
+            supports_reasoning_effort: Some(false),
+            reasoning_required: Some(true),
+            thinking_level_map: Some(fetched_thinking_level_map(&[], Some(true))),
+            ..CompatConfig::default()
+        });
+        assert!(entry.has_fixed_reasoning());
+        assert!(entry.available_thinking_levels().is_empty());
+        for level in [ThinkingLevel::Off, ThinkingLevel::High, ThinkingLevel::Max] {
+            assert_eq!(entry.clamp_thinking_level(level), ThinkingLevel::Off);
+        }
+
+        let mut generic = entry.clone();
+        generic.model.provider = "anthropic".to_string();
+        assert!(!generic.has_fixed_reasoning());
+        assert_eq!(generic.available_thinking_levels(), vec![ThinkingLevel::Off]);
+        let mut nonreasoning = entry.clone();
+        nonreasoning.model.reasoning = false;
+        assert!(!nonreasoning.has_fixed_reasoning());
+        assert_eq!(nonreasoning.available_thinking_levels(), vec![ThinkingLevel::Off]);
+        let mut optional = entry.clone();
+        optional.compat.as_mut().expect("compat").reasoning_required = Some(false);
+        assert!(!optional.has_fixed_reasoning());
+        let mut enabled = entry.clone();
+        enabled.compat.as_mut().expect("compat").supports_reasoning_effort = Some(true);
+        assert!(!enabled.has_fixed_reasoning());
+        let mut partial = entry.clone();
+        partial
+            .compat
+            .as_mut()
+            .and_then(|compat| compat.thinking_level_map.as_mut())
+            .expect("map")
+            .remove("high");
+        assert!(!partial.has_fixed_reasoning());
+        entry
+            .compat
+            .as_mut()
+            .and_then(|compat| compat.thinking_level_map.as_mut())
+            .expect("map")
+            .insert("high".to_string(), Some("high".to_string()));
+        assert!(!entry.has_fixed_reasoning());
+        assert_eq!(entry.available_thinking_levels(), vec![ThinkingLevel::High]);
     }
 
     #[test]

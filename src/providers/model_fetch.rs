@@ -2211,6 +2211,8 @@ struct OpenAiModelRow {
     #[serde(default)]
     reasoning_efforts: serde_json::Value,
     #[serde(default)]
+    always_reasons: serde_json::Value,
+    #[serde(default)]
     supported_reasoning_levels: serde_json::Value,
     #[serde(default)]
     reasoning_effort_map: serde_json::Value,
@@ -2300,7 +2302,8 @@ impl OpenAiModelRow {
     fn reasoning_levels(&self, provider: &str) -> Option<DiscoveredReasoning> {
         // Morse publishes reasoning_efforts at the top level, rather than the
         // supported_reasoning_levels used by other compatible providers.
-        let advertised = if canonical_provider_id(provider) == Some("morse") {
+        let is_morse = canonical_provider_id(provider) == Some("morse");
+        let advertised = if is_morse {
             &self.reasoning_efforts
         } else {
             self.metadata
@@ -2311,6 +2314,32 @@ impl OpenAiModelRow {
         .as_array()?;
         if advertised.len() > MAX_ADVERTISED_REASONING_LEVELS {
             return None;
+        }
+        if is_morse {
+            let always_reasons = match &self.always_reasons {
+                serde_json::Value::Null => false,
+                serde_json::Value::Bool(always_reasons) => *always_reasons,
+                _ => return None,
+            };
+            if advertised.is_empty() {
+                // An explicit empty effort array is evidence: either reasoning
+                // is always on with no effort control, or the model does not
+                // reason. Missing, malformed and all-unknown arrays are not.
+                return Some(DiscoveredReasoning {
+                    levels: if always_reasons {
+                        Vec::new()
+                    } else {
+                        vec![ThinkingLevel::Off]
+                    },
+                    effort_map: None,
+                    required: always_reasons.then_some(true),
+                });
+            }
+            if always_reasons {
+                // Morse defines fixed reasoning as having no accepted effort.
+                // Contradictory metadata cannot establish a selectable ladder.
+                return None;
+            }
         }
         let mut levels = Vec::new();
         for value in advertised {
@@ -2341,7 +2370,7 @@ impl OpenAiModelRow {
             .filter(|value| !value.is_null())
             .unwrap_or(&self.reasoning_effort_map);
         let mut effort_map = advertised_effort_map(raw_aliases, &levels);
-        if canonical_provider_id(provider) == Some("morse") {
+        if is_morse {
             add_morse_effort_aliases(&levels, &mut effort_map);
         }
         let required = self
@@ -4524,6 +4553,202 @@ mod tests {
     }
 
     #[test]
+    fn morse_empty_efforts_distinguish_fixed_nonreasoning_and_unknown_models() {
+        let body = r#"{"data":[
+            {"id":"fixed","type":"chat","reasoning_efforts":[],"always_reasons":true},
+            {"id":"plain","type":"chat","reasoning_efforts":[]},
+            {"id":"explicit-false","type":"chat","reasoning_efforts":[],"always_reasons":false},
+            {"id":"missing","type":"chat"},
+            {"id":"missing-efforts","type":"chat","always_reasons":true},
+            {"id":"malformed-efforts","type":"chat","reasoning_efforts":"high"},
+            {"id":"malformed-fixed","type":"chat","reasoning_efforts":[],"always_reasons":"true"},
+            {"id":"unknown-efforts","type":"chat","reasoning_efforts":["future",42]},
+            {"id":"contradictory","type":"chat","reasoning_efforts":["high"],"always_reasons":true},
+            {"id":"generic","type":"chat","reasoning_efforts":[],"always_reasons":true,
+             "supported_reasoning_levels":["high"]},
+            {"id":"nonchat","type":"image","reasoning_efforts":[],"always_reasons":true}
+        ]}"#;
+        let parsed = parse_openai_model_catalog("morse", body).expect("Morse catalog");
+        for id in ["fixed", "generic"] {
+            let metadata = &parsed.reasoning_levels[id];
+            assert!(metadata.levels.is_empty(), "{id}");
+            assert_eq!(metadata.required, Some(true), "{id}");
+            assert!(metadata.effort_map.is_none(), "{id}");
+        }
+        for id in ["plain", "explicit-false"] {
+            assert_eq!(parsed.reasoning_levels[id].levels, vec![ThinkingLevel::Off]);
+            assert_eq!(parsed.reasoning_levels[id].required, None);
+        }
+        for id in [
+            "missing", "missing-efforts", "malformed-efforts", "malformed-fixed",
+            "unknown-efforts", "contradictory", "nonchat",
+        ] {
+            assert!(!parsed.reasoning_levels.contains_key(id), "{id}");
+        }
+
+        let generic = parse_openai_model_catalog("relay", body).expect("generic catalog");
+        assert_eq!(generic.reasoning_levels.len(), 1);
+        assert_eq!(generic.reasoning_levels["generic"].levels, vec![ThinkingLevel::High]);
+        assert_eq!(generic.reasoning_levels["generic"].required, None);
+
+        let mut conflicting = vec![
+            serde_json::json!({"id":"model","type":"chat","reasoning_efforts":[],"always_reasons":true}),
+            serde_json::json!({"id":"MODEL","type":"chat","reasoning_efforts":[]}),
+            serde_json::json!({"id":"Model","type":"chat","reasoning_efforts":[],"always_reasons":true}),
+        ];
+        for _ in 0..2 {
+            let body = serde_json::json!({"data":conflicting}).to_string();
+            let parsed = parse_openai_model_catalog("morse", &body).expect("duplicate rows");
+            assert_eq!(parsed.models, vec!["model"]);
+            assert!(parsed.reasoning_levels.is_empty());
+            conflicting.reverse();
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One capability travels through cache, disk, controls and wire.
+    fn morse_fixed_reasoning_survives_cache_disk_requests_and_manual_overrides() {
+        let _guard = cache_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_model_cache();
+        let (base_url, server) = serve_model_catalog(
+            r#"{"data":[
+                {"id":"amazon/ergo-1.0","type":"chat","reasoning_efforts":[],"always_reasons":true},
+                {"id":"qwen/qwen3-coder","type":"chat","reasoning_efforts":[]},
+                {"id":"unknown-chat","type":"chat"}
+            ]}"#,
+        );
+        let route = test_catalog_route(&base_url);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let live = runtime
+            .block_on(refresh_provider_model_catalog_with_route("morse", "", route.clone()))
+            .expect("local fixture catalog");
+        server.join().expect("catalog server");
+        assert_eq!(live.source(), ModelCatalogSource::Live);
+        assert_eq!(live.reasoning_levels("AMAZON/ERGO-1.0"), Some([].as_slice()));
+        assert_eq!(live.reasoning_levels["amazon/ergo-1.0"].required, Some(true));
+        assert_eq!(
+            live.reasoning_levels("qwen/qwen3-coder"),
+            Some([ThinkingLevel::Off].as_slice())
+        );
+        assert_eq!(live.reasoning_levels("unknown-chat"), None);
+        let warm = runtime
+            .block_on(fetch_provider_model_catalog_with_route("morse", "", Some(route)))
+            .expect("cache after fixture server closed");
+        assert_eq!(warm.source(), ModelCatalogSource::Cache);
+        assert_eq!(warm.reasoning_levels, live.reasoning_levels);
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let models_path = directory.path().join("models.json");
+        let manual = serde_json::json!({"providers":{"morse":{
+            "api":"openai-completions", "baseUrl":base_url, "authHeader":false
+        }}});
+        std::fs::write(&models_path, manual.to_string()).expect("write local route");
+        let persisted_path = persist_provider_model_catalog(&models_path, &warm)
+            .expect("persist fixed reasoning");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(persisted_path).expect("read generated catalog"))
+                .expect("generated JSON");
+        let rows = saved["providers"]["morse"]["models"].as_array().expect("models");
+        let fixed = rows.iter().find(|row| row["id"] == "amazon/ergo-1.0").expect("fixed row");
+        assert_eq!(fixed["reasoningLevels"], serde_json::json!([]));
+        assert_eq!(fixed["reasoningRequired"], true);
+        assert!(fixed.get("reasoningEffortMap").is_none());
+        let plain = rows.iter().find(|row| row["id"] == "qwen/qwen3-coder").expect("plain row");
+        assert_eq!(plain["reasoningLevels"], serde_json::json!(["off"]));
+        let unknown = rows.iter().find(|row| row["id"] == "unknown-chat").expect("unknown row");
+        assert!(unknown.get("reasoningLevels").is_none());
+        assert_eq!(std::fs::read_to_string(&models_path).expect("manual route"), manual.to_string());
+
+        clear_model_cache();
+        let load = || {
+            let registry =
+                ModelRegistry::load_with_credential_resolver(Some(models_path.clone()), |_| None);
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            registry
+        };
+        let registry = load();
+        let fixed = registry.find("morse", "amazon/ergo-1.0").expect("restored fixed model");
+        assert!(fixed.model.reasoning);
+        assert!(fixed.has_fixed_reasoning());
+        assert!(fixed.available_thinking_levels().is_empty());
+        for level in [ThinkingLevel::Off, ThinkingLevel::High, ThinkingLevel::Max] {
+            assert_eq!(fixed.clamp_thinking_level(level), ThinkingLevel::Off);
+            let request = reasoning_request(&fixed, level);
+            assert!(request.get("reasoning_effort").is_none());
+            assert!(request.get("thinking").is_none());
+            assert!(request.get("reasoning").is_none());
+        }
+        let plain = registry.find("morse", "qwen/qwen3-coder").expect("restored plain model");
+        assert!(!plain.model.reasoning);
+        assert!(!plain.has_fixed_reasoning());
+        assert_eq!(plain.available_thinking_levels(), vec![ThinkingLevel::Off]);
+        assert!(reasoning_request(&plain, ThinkingLevel::High).get("reasoning_effort").is_none());
+        let unknown = registry.find("morse", "unknown-chat").expect("model without capability evidence");
+        assert!(unknown.model.reasoning, "missing metadata preserves the Morse preset");
+        assert!(!unknown.has_fixed_reasoning());
+
+        let provider = crate::providers::openai::OpenAIProvider::new(&fixed.model.id)
+            .with_provider_name("morse")
+            .with_reasoning(true)
+            .with_compat(fixed.compat.clone());
+        let context = crate::provider::Context {
+            messages: vec![crate::model::Message::assistant(crate::model::AssistantMessage {
+                api: "openai-completions".to_string(),
+                provider: "morse".to_string(),
+                model: fixed.model.id.clone(),
+                content: vec![
+                    crate::model::ContentBlock::Thinking(crate::model::ThinkingContent {
+                        thinking: "fixed reasoning survives continuation".to_string(),
+                        thinking_signature: None,
+                    }),
+                    crate::model::ContentBlock::Text(crate::model::TextContent::new("answer")),
+                ],
+                ..crate::model::AssistantMessage::default()
+            })].into(),
+            ..crate::provider::Context::default()
+        };
+        let continuation = serde_json::to_value(provider.build_request(
+            &context,
+            &crate::provider::StreamOptions {
+                thinking_level: Some(ThinkingLevel::Off),
+                ..crate::provider::StreamOptions::default()
+            },
+        )).expect("fixed reasoning continuation");
+        assert_eq!(continuation["messages"][0]["reasoning_content"], "fixed reasoning survives continuation");
+        assert!(continuation.get("reasoning_effort").is_none());
+
+        for (patch, expected_fixed, expected_effort) in [
+            (serde_json::json!({"compat":{"supportsTools":false}}), true, None),
+            (serde_json::json!({"compat":{"thinkingLevelMap":{"high":"high"}}}), false, Some("high")),
+            (serde_json::json!({"compat":{"thinkingLevelMap":{"high":"high"},"supportsReasoningEffort":false}}), false, None),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"}}}}), false, Some("high")),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"compat":{"thinkingLevelMap":{"high":"high"}}}}}), false, Some("high")),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"},"compat":{"supportsReasoningEffort":false}}}}), false, None),
+            (serde_json::json!({"compat":{"supportsReasoningEffort":false},"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"}}}}), false, None),
+            (serde_json::json!({"compat":{"supportsReasoningEffort":false},"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"},"compat":{"supportsReasoningEffort":true}}}}), false, Some("high")),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"reasoning":false}}}), false, None),
+            (serde_json::json!({"models":[{"id":"amazon/ergo-1.0","reasoning":true,"thinkingLevelMap":{"high":"high"}}]}), false, Some("high")),
+        ] {
+            let mut settings = manual.clone();
+            settings["providers"]["morse"].as_object_mut().expect("provider")
+                .extend(patch.as_object().expect("patch").clone());
+            std::fs::write(&models_path, settings.to_string()).expect("write manual override");
+            let entry = load().find("morse", "amazon/ergo-1.0").expect("manual model");
+            assert_eq!(entry.has_fixed_reasoning(), expected_fixed, "{patch}");
+            assert_eq!(
+                reasoning_request(&entry, ThinkingLevel::High)
+                    .get("reasoning_effort").and_then(serde_json::Value::as_str),
+                expected_effort,
+                "{patch}"
+            );
+        }
+    }
+
+    #[test]
     fn morse_effort_aliases_round_up_without_changing_off_or_explicit_aliases() {
         let body = r#"{"data":[
             {"id":"sparse","type":"chat",
@@ -4564,7 +4789,10 @@ mod tests {
         for id in ["complete", "off-only"] {
             assert!(parsed.reasoning_levels[id].effort_map.is_none(), "{id}");
         }
-        assert!(!parsed.reasoning_levels.contains_key("empty"));
+        assert_eq!(
+            parsed.reasoning_levels["empty"].levels,
+            vec![ThinkingLevel::Off]
+        );
         assert_eq!(
             parsed.reasoning_levels["sparse"].levels,
             vec![
@@ -4725,7 +4953,10 @@ mod tests {
             ]
         );
         assert!(!morse.reasoning_levels.contains_key("image-model"));
-        assert!(!morse.reasoning_levels.contains_key("qwen/qwen3-coder"));
+        assert_eq!(
+            morse.reasoning_levels["qwen/qwen3-coder"].levels,
+            vec![ThinkingLevel::Off]
+        );
 
         // Generic OpenAI-compatible providers do not promise a "type" field;
         // retain their previous acceptance and reasoning metadata rules.

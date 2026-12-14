@@ -12637,7 +12637,7 @@ pub(crate) async fn run_set_model_command(
                 |entry| entry.model.display_label(),
             );
             if thinking.is_some() {
-                let level = handle.thinking_level().unwrap_or_default();
+                let level = thinking_level_label(handle, handle.thinking_level());
                 PiMsg::System(format!("model set to {label}; thinking: {level}"))
             } else {
                 PiMsg::System(format!("model set to {label}"))
@@ -12889,14 +12889,7 @@ async fn new_session_command(
             if let Some(ask) = handle.ask_tool() {
                 drop(install_ask_forwarder(&ask, agent_tx, runtime_handle));
             }
-            let thinking_label = handle.state().await.ok().map_or_else(
-                || String::from("off"),
-                |state| {
-                    state
-                        .thinking_level
-                        .map_or_else(|| String::from("off"), |level| level.to_string())
-                },
-            );
+            let thinking_label = thinking_level_label(handle, handle.thinking_level());
             send_conversation_reset(
                 handle,
                 agent_tx,
@@ -12941,6 +12934,7 @@ async fn run_session_info_command(
         || format!("{}/{}", state.provider, state.model_id),
         |entry| crate::interactive::session_model_line(&entry),
     );
+    let thinking = thinking_level_label(handle, state.thinking_level);
     let info = handle
         .with_session(|session| {
             let file = session.path.as_ref().map_or_else(
@@ -12951,10 +12945,6 @@ async fn run_session_info_command(
             format!(
                 "Session info:\n  file: {file}\n  id: {id}\n  name: {name}\n  model: {model}\n  thinking: {thinking}\n  messageCount: {message_count}",
                 id = state.session_id.as_deref().unwrap_or("-"),
-                thinking = state
-                    .thinking_level
-                    .as_ref()
-                    .map_or_else(|| String::from("off"), ToString::to_string),
                 message_count = state.message_count,
             )
         })
@@ -13221,6 +13211,7 @@ fn write_private_file(
 /// request would carry as JSON to a private temp file.
 fn run_dump_command(handle: &mut crate::sdk::AgentSessionHandle) -> PiMsg {
     let (provider, model_id) = handle.model();
+    let thinking_label = thinking_level_label(handle, handle.thinking_level());
     let agent = &mut handle.session_mut().agent;
     if agent.messages().is_empty() {
         return PiMsg::System(String::from("No messages to dump yet."));
@@ -13241,7 +13232,7 @@ fn run_dump_command(handle: &mut crate::sdk::AgentSessionHandle) -> PiMsg {
         })
         .unwrap_or_default();
     let mut text = format!(
-        "Model: {provider}/{model_id}\nThinking: {thinking}\n{}Tools: {}\n\n",
+        "Model: {provider}/{model_id}\nThinking: {thinking_label}\n{}Tools: {}\n\n",
         service_tier
             .as_deref()
             .map_or_else(String::new, |tier| format!("Service tier: {tier}\n")),
@@ -13412,6 +13403,23 @@ fn run_fast_command(
     )
 }
 
+/// Fixed reasoning has no configurable effort; the internal Off sentinel
+/// only omits the wire parameter and must not appear as disabled reasoning.
+fn thinking_level_label(
+    handle: &crate::sdk::AgentSessionHandle,
+    level: Option<crate::model::ThinkingLevel>,
+) -> String {
+    if handle
+        .session()
+        .current_model_entry()
+        .is_some_and(|entry| entry.has_fixed_reasoning())
+    {
+        String::from("fixed (always on)")
+    } else {
+        level.unwrap_or_default().to_string()
+    }
+}
+
 pub(crate) async fn run_set_thinking_command(
     handle: &mut crate::sdk::AgentSessionHandle,
     level: Option<crate::model::ThinkingLevel>,
@@ -13422,17 +13430,15 @@ pub(crate) async fn run_set_thinking_command(
         None => match handle.state().await {
             Ok(state) => PiMsg::System(format!(
                 "Thinking level: {}",
-                state
-                    .thinking_level
-                    .as_ref()
-                    .map_or_else(|| String::from("off"), ToString::to_string)
+                thinking_level_label(handle, state.thinking_level)
             )),
             Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
         },
         Some(level) => match handle.set_thinking_level(level).await {
             Ok(()) => {
                 selected = true;
-                PiMsg::System(format!("Thinking level: {level}"))
+                let label = thinking_level_label(handle, handle.thinking_level());
+                PiMsg::System(format!("Thinking level: {label}"))
             }
             Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
         },
@@ -13541,7 +13547,14 @@ async fn send_status_snapshot(
     let _ = agent_tx.send(PiMsg::StatusSnapshot(
         crate::interactive::FtuiStatusSnapshot {
             model,
-            thinking: handle.thinking_level().map(|level| level.to_string()),
+            thinking: if entry
+                .as_ref()
+                .is_some_and(crate::models::ModelEntry::has_fixed_reasoning)
+            {
+                Some(String::from("fixed"))
+            } else {
+                handle.thinking_level().map(|level| level.to_string())
+            },
             mode,
             cwd: home_relative(cwd),
             vcs: crate::interactive::read_vcs_info(cwd),
@@ -13795,7 +13808,17 @@ async fn run_cycle_thinking_command(
     let selected = matches!(&result, Ok(Some(_)));
     let msg = match result {
         Ok(Some(level)) => PiMsg::System(format!("Thinking level: {level}")),
-        Ok(None) => PiMsg::System(String::from("Current model does not support thinking")),
+        Ok(None) => PiMsg::System(String::from(
+            if handle
+                .session()
+                .current_model_entry()
+                .is_some_and(|entry| entry.has_fixed_reasoning())
+            {
+                "Thinking is fixed (always on); this model has no adjustable thinking level"
+            } else {
+                "Current model does not support thinking"
+            },
+        )),
         Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
     };
     let _ = agent_tx.send(msg);
@@ -19988,6 +20011,101 @@ mod tests {
         assert_eq!(context_percent(500_000, Some(128_000)), 100);
         assert_eq!(context_percent(10, Some(0)), 0);
         assert_eq!(context_percent(10, None), 0);
+    }
+
+    #[test]
+    fn fixed_reasoning_controls_report_always_on_without_mutation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let directory = tempfile::tempdir().expect("tempdir");
+        runtime.block_on(async {
+            let mut entry = crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0")
+                .expect("Morse entry");
+            entry.model.reasoning = true;
+            entry.compat = Some(
+                serde_json::from_value(serde_json::json!({
+                    "supportsReasoningEffort": false,
+                    "reasoningRequired": true,
+                    "thinkingLevelMap": {
+                        "off": null, "minimal": null, "low": null, "medium": null,
+                        "high": null, "xhigh": null, "max": null
+                    }
+                }))
+                .expect("fixed reasoning capabilities"),
+            );
+            let provider = crate::providers::create_provider(&entry, None).expect("Morse provider");
+            let agent = crate::agent::Agent::new(
+                provider,
+                crate::tools::ToolRegistry::from_tools(Vec::new()),
+                crate::agent::AgentConfig {
+                    stream_options: crate::provider::StreamOptions {
+                        thinking_level: Some(crate::model::ThinkingLevel::Off),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let mut stored = crate::session::Session::in_memory();
+            stored.set_model_header(
+                Some(entry.model.provider.clone()),
+                Some(entry.model.id.clone()),
+                Some("off".to_string()),
+            );
+            let before_entries = serde_json::to_value(&stored.entries).unwrap();
+            let mut session = crate::agent::AgentSession::new(
+                agent,
+                Arc::new(asupersync::sync::Mutex::new(stored)),
+                false,
+                crate::compaction::ResolvedCompactionSettings::default(),
+            );
+            session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![entry]),
+            );
+            let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+                session,
+                crate::sdk::EventListeners::default(),
+            );
+            let (sender, receiver) = mpsc::channel();
+            assert!(!run_set_thinking_command(&mut handle, None, &sender).await);
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::System(text) if text == "Thinking level: fixed (always on)"
+            ));
+            assert!(!run_set_thinking_command(
+                &mut handle,
+                Some(crate::model::ThinkingLevel::High),
+                &sender,
+            )
+            .await);
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::AgentError(text) if text.contains("fixed reasoning")
+            ));
+            assert!(!run_cycle_thinking_command(&mut handle, &sender).await);
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::System(text) if text.contains("fixed (always on)")
+            ));
+            assert_eq!(handle.thinking_level(), Some(crate::model::ThinkingLevel::Off));
+            assert_eq!(
+                handle
+                    .with_session(|session| serde_json::to_value(&session.entries).unwrap())
+                    .await
+                    .unwrap(),
+                before_entries
+            );
+            run_session_info_command(&handle, &sender).await;
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::System(text) if text.contains("thinking: fixed (always on)")
+            ));
+            send_status_snapshot(&handle, directory.path(), &sender).await;
+            let PiMsg::StatusSnapshot(snapshot) = receiver.try_recv().unwrap() else {
+                panic!("expected status snapshot");
+            };
+            assert_eq!(snapshot.thinking.as_deref(), Some("fixed"));
+        });
     }
 
     /// The driver builds the snapshot from the live session: the catalog

@@ -3284,7 +3284,7 @@ fn session_model_state(
 }
 
 /// The session's ACP `configOptions` (GH #245): a `model` select (values are
-/// `provider/id`) and a `thought_level` select, each with its current value.
+/// `provider/id`) and, unless reasoning is fixed, a `thought_level` select.
 /// `current_model` is `(provider, id)`; `thinking` the current level name.
 fn session_config_options(
     current_model: (&str, &str),
@@ -3292,10 +3292,17 @@ fn session_config_options(
     available_models: &[ModelEntry],
 ) -> Value {
     let models = session_model_state(current_model, available_models);
-    config_options_with_models(&models, thinking)
+    let fixed_reasoning =
+        crate::models::find_model_entry(available_models, current_model.0, current_model.1)
+            .is_some_and(ModelEntry::has_fixed_reasoning);
+    config_options_with_models(&models, thinking, fixed_reasoning)
 }
 
-fn config_options_with_models(models: &AcpModelState, thinking: &str) -> Value {
+fn config_options_with_models(
+    models: &AcpModelState,
+    thinking: &str,
+    fixed_reasoning: bool,
+) -> Value {
     let model_options: Vec<Value> = models
         .available_models
         .iter()
@@ -3307,28 +3314,29 @@ fn config_options_with_models(models: &AcpModelState, thinking: &str) -> Value {
             })
         })
         .collect();
-    let thought_options: Vec<Value> = THOUGHT_LEVELS
-        .iter()
-        .map(|level| json!({ "value": level, "name": level }))
-        .collect();
-    json!([
-        {
-            "id": "model",
-            "name": "Model",
-            "category": "model",
-            "type": "select",
-            "currentValue": models.current_model_id,
-            "options": model_options,
-        },
-        {
+    let mut options = vec![json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": models.current_model_id,
+        "options": model_options,
+    })];
+    if !fixed_reasoning {
+        let thought_options: Vec<Value> = THOUGHT_LEVELS
+            .iter()
+            .map(|level| json!({ "value": level, "name": level }))
+            .collect();
+        options.push(json!({
             "id": "thought_level",
             "name": "Thinking",
             "category": "thought_level",
             "type": "select",
             "currentValue": thinking,
             "options": thought_options,
-        },
-    ])
+        }));
+    }
+    Value::Array(options)
 }
 
 /// New, loaded and resumed sessions expose identical discovery contracts.
@@ -3340,9 +3348,15 @@ fn session_setup_response(session_id: &str, state: &AcpSessionState) -> Result<O
     let (provider, model) = handle.model();
     let available = live_acp_models(handle, &state.available_models, &state.config, &state.cwd)?;
     let models = session_model_state((&provider, &model), &available);
+    let current_entry = handle.session().current_model_entry();
+    let fixed_reasoning = current_entry
+        .as_ref()
+        .or_else(|| crate::models::find_model_entry(&available, &provider, &model))
+        .is_some_and(ModelEntry::has_fixed_reasoning);
     let mut config_options = config_options_with_models(
         &models,
         &handle.thinking_level().unwrap_or_default().to_string(),
+        fixed_reasoning,
     );
     planning::append_option(
         &mut config_options,
@@ -3415,10 +3429,16 @@ fn config_options_for_handle(
 ) -> Result<Value> {
     let (provider, model) = handle.model();
     let available = live_acp_models(handle, available_models, config, cwd)?;
-    let mut options = session_config_options(
-        (&provider, &model),
+    let models = session_model_state((&provider, &model), &available);
+    let current_entry = handle.session().current_model_entry();
+    let fixed_reasoning = current_entry
+        .as_ref()
+        .or_else(|| crate::models::find_model_entry(&available, &provider, &model))
+        .is_some_and(ModelEntry::has_fixed_reasoning);
+    let mut options = config_options_with_models(
+        &models,
         &handle.thinking_level().unwrap_or_default().to_string(),
-        &available,
+        fixed_reasoning,
     );
     planning::append_option(
         &mut options,
@@ -7862,6 +7882,148 @@ mod tests {
 
         let unlisted = session_config_options(("local", "llama"), "off", &[]);
         assert_eq!(unlisted[0]["options"][0]["value"], "local/llama");
+    }
+
+    fn fixed_reasoning_acp_entry() -> ModelEntry {
+        let mut entry = test_model_entry("morse", "amazon/ergo-1.0");
+        entry.model.api = "openai-completions".to_string();
+        entry.api_key = Some("fixed-reasoning-fixture-key".to_string());
+        entry.compat = Some(
+            serde_json::from_value(json!({
+                "supportsReasoningEffort": false,
+                "reasoningRequired": true,
+                "thinkingLevelMap": {
+                    "off": null, "minimal": null, "low": null, "medium": null,
+                    "high": null, "xhigh": null, "max": null
+                }
+            }))
+            .expect("fixed reasoning capabilities"),
+        );
+        entry
+    }
+
+    #[test]
+    fn session_config_options_hide_effort_only_for_the_selected_fixed_model() {
+        let fixed = fixed_reasoning_acp_entry();
+        assert!(fixed.has_fixed_reasoning());
+        assert!(fixed.available_thinking_levels().is_empty());
+        let adjustable = test_model_entry("morse", "adjustable");
+        let mut non_reasoning = test_model_entry("openai", "gpt-4o");
+        non_reasoning.model.reasoning = false;
+        let available = [fixed, adjustable, non_reasoning];
+
+        let fixed_options =
+            session_config_options(("morse", "amazon/ergo-1.0"), "high", &available);
+        let fixed_options = fixed_options.as_array().expect("config options");
+        assert_eq!(fixed_options.len(), 1);
+        assert_eq!(fixed_options[0]["id"], "model");
+        assert_eq!(fixed_options[0]["category"], "model");
+        assert_eq!(fixed_options[0]["type"], "select");
+        assert_eq!(fixed_options[0]["currentValue"], "morse/amazon/ergo-1.0");
+        let choices = fixed_options[0]["options"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0]["value"], "morse/amazon/ergo-1.0");
+        assert_eq!(choices[1]["value"], "morse/adjustable");
+        assert_eq!(choices[2]["value"], "openai/gpt-4o");
+
+        for current in [
+            ("morse", "adjustable"),
+            ("openai", "gpt-4o"),
+            ("local", "unlisted"),
+        ] {
+            let options = session_config_options(current, "high", &available);
+            let options = options.as_array().expect("config options");
+            assert_eq!(options.len(), 2);
+            assert_eq!(options[0]["id"], "model");
+            assert_eq!(
+                options[0]["currentValue"],
+                format!("{}/{}", current.0, current.1)
+            );
+            let thought = options
+                .iter()
+                .find(|option| option["id"] == "thought_level")
+                .expect("ordinary models retain the thinking control");
+            assert_eq!(thought["category"], "thought_level");
+            assert_eq!(thought["type"], "select");
+            assert_eq!(thought["currentValue"], "high");
+            let levels = thought["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| option["value"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                levels,
+                vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+            );
+        }
+    }
+
+    #[test]
+    fn live_config_options_use_active_capabilities_when_choices_are_missing_or_stale() {
+        for fixed_runtime in [true, false] {
+            let configured = fixed_reasoning_acp_entry();
+            let mut active = configured.clone();
+            if !fixed_runtime {
+                active.compat = None;
+            }
+            let provider = providers::create_provider(&active, None).expect("Morse provider");
+            let tools = ToolRegistry::new(&[], std::path::Path::new("."), None);
+            let mut agent =
+                crate::agent::Agent::new(provider, tools, crate::agent::AgentConfig::default());
+            agent.stream_options_mut().thinking_level = Some(crate::model::ThinkingLevel::High);
+            let mut stored = Session::in_memory();
+            stored.set_model_header(
+                Some(active.model.provider.clone()),
+                Some(active.model.id.clone()),
+                Some("high".to_string()),
+            );
+            let session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(stored)),
+                false,
+                ResolvedCompactionSettings::default(),
+            )
+            .with_model_registry(ModelRegistry::from_entries_for_tests(vec![active]));
+            let state = AcpSessionState {
+                agent_session: Some(AgentSessionHandle::from_session_with_listeners(
+                    session,
+                    EventListeners::default(),
+                )),
+                // An active fixed model can be absent from the offered list.
+                // A stale fixed row must not override an adjustable runtime.
+                available_models: if fixed_runtime {
+                    Vec::new()
+                } else {
+                    vec![configured]
+                },
+                cwd: PathBuf::from("."),
+                config: Arc::new(Config::default()),
+                plan_auto_approve: false,
+                plan_models: planning::ModelRoles::default(),
+                global_dir: PathBuf::from("."),
+                mcp: None,
+            };
+
+            let setup = session_setup_response("fixed-fixture", &state)
+                .expect("session setup")
+                .expect("live session");
+            let live = config_options_for(&state)
+                .expect("live configuration")
+                .expect("live session");
+            assert_eq!(setup["configOptions"], live);
+            let options = live.as_array().expect("config options");
+            let model = options
+                .iter()
+                .find(|option| option["id"] == "model")
+                .expect("model selection remains available");
+            assert_eq!(model["currentValue"], "morse/amazon/ergo-1.0");
+            assert_eq!(model["options"][0]["value"], "morse/amazon/ergo-1.0");
+            assert_eq!(
+                options.iter().any(|option| option["id"] == "thought_level"),
+                !fixed_runtime
+            );
+        }
     }
 
     #[test]

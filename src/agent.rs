@@ -16382,6 +16382,90 @@ mod extensions_integration_tests {
     }
 
     #[test]
+    fn fixed_reasoning_rejects_explicit_session_thinking_without_mutation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("session directory");
+            let path = directory.path().join("fixed-session.jsonl");
+            let mut entry = compaction_override_entry("morse", "fixed-model", false);
+            entry.model.reasoning = true;
+            entry.compat = Some(crate::models::CompatConfig {
+                supports_reasoning_effort: Some(false),
+                reasoning_required: Some(true),
+                thinking_level_map: Some(
+                    [
+                        crate::model::ThinkingLevel::Off,
+                        crate::model::ThinkingLevel::Minimal,
+                        crate::model::ThinkingLevel::Low,
+                        crate::model::ThinkingLevel::Medium,
+                        crate::model::ThinkingLevel::High,
+                        crate::model::ThinkingLevel::XHigh,
+                        crate::model::ThinkingLevel::Max,
+                    ]
+                    .into_iter()
+                    .map(|level| (level.to_string(), None))
+                    .collect(),
+                ),
+                ..Default::default()
+            });
+            assert!(entry.has_fixed_reasoning());
+            let provider = crate::providers::create_provider(&entry, None).expect("provider");
+            let agent = Agent::new(
+                provider,
+                ToolRegistry::without_builtins(None),
+                AgentConfig {
+                    stream_options: StreamOptions {
+                        thinking_level: Some(crate::model::ThinkingLevel::Off),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let mut stored = Session::in_memory();
+            stored.path = Some(path.clone());
+            stored.set_model_header(
+                Some("morse".to_string()),
+                Some("fixed-model".to_string()),
+                Some("off".to_string()),
+            );
+            let before_header = serde_json::to_value(&stored.header).expect("header");
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(stored)),
+                true,
+                ResolvedCompactionSettings::default(),
+            );
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry]));
+            let installed = session.agent.provider();
+
+            for level in [
+                crate::model::ThinkingLevel::Off,
+                crate::model::ThinkingLevel::High,
+            ] {
+                let error = session
+                    .set_thinking_level(level)
+                    .await
+                    .expect_err("fixed reasoning must reject an explicit level");
+                assert!(
+                    error.to_string().contains("does not support an adjustable thinking level")
+                );
+                assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+                assert_eq!(
+                    session.agent.stream_options().thinking_level,
+                    Some(crate::model::ThinkingLevel::Off),
+                );
+                let stored = session.session.try_lock().expect("session");
+                assert_eq!(
+                    serde_json::to_value(&stored.header).expect("header"),
+                    before_header,
+                );
+                assert!(stored.entries.is_empty());
+                assert!(!path.exists(), "rejected settings must not persist a session");
+            }
+        });
+    }
+
+    #[test]
     fn set_model_registry_materializes_extension_ai_models_lazily() {
         let runtime = RuntimeBuilder::current_thread()
             .build()
@@ -25322,6 +25406,15 @@ impl AgentSession {
                     let provider = self.agent.provider();
                     (provider.name().to_string(), provider.model_id().to_string())
                 });
+        if self
+            .model_registry_snapshot()?
+            .and_then(|registry| registry.find(&provider_id, &model_id))
+            .is_some_and(|entry| entry.has_fixed_reasoning())
+        {
+            return Err(Error::validation(
+                "This model uses fixed reasoning and does not support an adjustable thinking level",
+            ));
+        }
         let effective_level = self.clamp_thinking_level_for_model(&provider_id, &model_id, level);
         let level_string = effective_level.to_string();
         let changed = candidate

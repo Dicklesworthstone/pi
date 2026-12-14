@@ -774,6 +774,11 @@ impl PiApp {
         let is_bash_mode = parse_bash_command(&input_text).is_some();
 
         let (thinking_label, thinking_style, thinking_border_style) = match thinking_level {
+            _ if self.model_entry.has_fixed_reasoning() => (
+                "fixed",
+                self.styles.accent_bold.clone(),
+                self.styles.accent.clone(),
+            ),
             ThinkingLevel::Off => (
                 "off",
                 self.styles.muted_bold.clone(),
@@ -942,7 +947,11 @@ impl PiApp {
         let model_label = self.model_entry.model.status_label();
         let status_ctx = crate::status_line::StatusContext {
             model: model_label.as_str(),
-            thinking_level: thinking_level.as_deref(),
+            thinking_level: if self.model_entry.has_fixed_reasoning() {
+                Some("fixed")
+            } else {
+                thinking_level.as_deref()
+            },
             mode,
             cwd: cwd.as_ref(),
             git_branch: self.vcs_info.as_deref(),

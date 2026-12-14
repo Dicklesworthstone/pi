@@ -598,7 +598,12 @@ impl PiApp {
                 .unwrap_or_else(|| self.model_entry.clone());
             let levels = entry.available_thinking_levels();
             if levels.len() <= 1 {
-                self.status_message = Some("Current model does not support thinking".to_string());
+                self.status_message = Some(if entry.has_fixed_reasoning() {
+                    "This model uses fixed reasoning (always on); its effort cannot be changed"
+                        .to_string()
+                } else {
+                    "Current model does not support thinking".to_string()
+                });
                 return;
             }
             let current = session_guard
@@ -2073,6 +2078,93 @@ mod tests {
         assert_eq!(
             app.status_message.as_deref(),
             Some("Current model does not support thinking")
+        );
+    }
+
+    #[test]
+    fn fixed_reasoning_controls_preserve_state_and_display_always_on() {
+        let mut current = model_entry("morse", "amazon/ergo-1.0", Some("test-key"), HashMap::new());
+        current.compat = Some(
+            serde_json::from_value(serde_json::json!({
+                "supportsReasoningEffort": false,
+                "reasoningRequired": true,
+                "thinkingLevelMap": {
+                    "off": null, "minimal": null, "low": null, "medium": null,
+                    "high": null, "xhigh": null, "max": null
+                }
+            }))
+            .expect("fixed reasoning compatibility"),
+        );
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let mut app = build_test_app(current.clone(), vec![current.clone()]);
+        {
+            let mut agent = app.agent.try_lock().expect("agent");
+            agent.set_provider(provider);
+            agent.handle.session_mut().set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![current]),
+            );
+            agent.stream_options_mut().thinking_level = Some(crate::model::ThinkingLevel::Off);
+        }
+        app.session.try_lock().expect("session").set_model_header(
+            Some("morse".to_string()),
+            Some("amazon/ergo-1.0".to_string()),
+            Some("off".to_string()),
+        );
+        let before_entries = app.session.try_lock().expect("session").entries.len();
+
+        app.input.set_value("/thinking");
+        let _ = app.handle_slash_command(SlashCommand::Thinking, "");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Thinking level: fixed (always on)")
+        );
+        for level in ["off", "high", "max"] {
+            let command = format!("/thinking {level}");
+            app.input.set_value(&command);
+            let _ = app.handle_slash_command(SlashCommand::Thinking, level);
+            assert!(app.model_selection.is_none(), "fixed effort must not start a save");
+            assert_eq!(app.input.value(), command);
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some("This model uses fixed reasoning (always on); its effort cannot be changed")
+            );
+        }
+        app.handle_action(
+            AppAction::CycleThinkingLevel,
+            &KeyMsg::from_type(KeyType::ShiftTab),
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("This model uses fixed reasoning (always on); its effort cannot be changed")
+        );
+        assert_eq!(
+            app.agent.try_lock().expect("agent").stream_options().thinking_level,
+            Some(crate::model::ThinkingLevel::Off)
+        );
+        {
+            let session = app.session.try_lock().expect("session");
+            assert_eq!(session.entries.len(), before_entries);
+            assert_eq!(session.header.thinking_level.as_deref(), Some("off"));
+            assert!(app.format_session_info(&session).contains("thinking: fixed (always on)"));
+            // A busy session must not turn the mandatory-reasoning badge into Off.
+            let input = app.render_input();
+            assert!(input.contains("[thinking: fixed]"), "{input}");
+            assert!(!input.contains("[thinking: off]"), "{input}");
+        }
+
+        app.input.set_value("/new");
+        let _ = app.handle_slash_command(SlashCommand::New, "");
+        assert!(
+            app.status_message.as_deref().is_some_and(|status| {
+                status.contains("Thinking level: fixed (always on)")
+            }),
+            "{:?}",
+            app.status_message
+        );
+        assert_eq!(
+            app.session.try_lock().expect("new session").header.thinking_level.as_deref(),
+            Some("off"),
+            "the internal no-effort sentinel must not be presented as disabled reasoning"
         );
     }
 

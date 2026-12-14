@@ -5348,9 +5348,21 @@ async fn run_with_input(
                     let inner_session = guard.session.lock(&cx).await.map_err(|err| {
                         Error::session(format!("inner session lock failed: {err}"))
                     })?;
-                    catalog
-                        .current_or_runtime(&inner_session, &runtime_provider, &runtime_model_id)
-                        .map_or(level, |entry| entry.clamp_thinking_level(level))
+                    let entry = catalog.current_or_runtime(
+                        &inner_session,
+                        &runtime_provider,
+                        &runtime_model_id,
+                    );
+                    if entry.is_some_and(ModelEntry::has_fixed_reasoning) {
+                        let _ = out_tx.send(response_error(
+                            id,
+                            "set_thinking_level",
+                            "This model uses fixed reasoning and does not support an adjustable thinking level"
+                                .to_string(),
+                        ));
+                        continue;
+                    }
+                    entry.map_or(level, |entry| entry.clamp_thinking_level(level))
                 };
 
                 // Apply the thinking level without holding the lock across await
@@ -5416,6 +5428,11 @@ async fn run_with_input(
                     }
 
                     let levels = entry.available_thinking_levels();
+                    if levels.is_empty() {
+                        let _ =
+                            out_tx.send(response_ok(id, "cycle_thinking_level", Some(Value::Null)));
+                        continue;
+                    }
                     let current = guard
                         .agent
                         .stream_options()
@@ -18516,7 +18533,7 @@ fn rpc_model_from_entry(entry: &ModelEntry) -> Value {
         .map(|t| t.as_str())
         .collect::<Vec<_>>();
 
-    json!({
+    let mut model = json!({
         "id": entry.model.id,
         "name": entry.model.name,
         "api": entry.model.api,
@@ -18527,7 +18544,11 @@ fn rpc_model_from_entry(entry: &ModelEntry) -> Value {
         "contextWindow": entry.model.context_window,
         "maxTokens": entry.model.max_tokens,
         "cost": entry.model.cost,
-    })
+    });
+    if entry.has_fixed_reasoning() {
+        model["fixedReasoning"] = Value::Bool(true);
+    }
+    model
 }
 
 struct SessionStateInputs {
@@ -19577,6 +19598,14 @@ async fn apply_thinking_level_for_session(
     // Reserving admission first also leaves cancelled preparation harmless.
     let admission = guard.provider_admission_gate();
     let _provider_authority = admission.acquire_transition_authority(cx).await?;
+    if guard
+        .current_model_entry()
+        .is_some_and(|entry| entry.has_fixed_reasoning())
+    {
+        return Err(Error::validation(
+            "This model uses fixed reasoning and does not support an adjustable thinking level",
+        ));
+    }
     let mut state = OwnedMutexGuard::lock(shared_state, cx)
         .await
         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -19965,6 +19994,25 @@ mod tests {
             compat: None,
             oauth_config: None,
         }
+    }
+
+    fn fixed_reasoning_morse_entry() -> ModelEntry {
+        let mut entry =
+            crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0").expect("Morse entry");
+        entry.model.reasoning = true;
+        entry.api_key = Some("fixed-reasoning-fixture-key".to_string());
+        entry.compat = Some(
+            serde_json::from_value(json!({
+                "supportsReasoningEffort": false,
+                "reasoningRequired": true,
+                "thinkingLevelMap": {
+                    "off": null, "minimal": null, "low": null, "medium": null,
+                    "high": null, "xhigh": null, "max": null
+                }
+            }))
+            .expect("fixed reasoning capabilities"),
+        );
+        entry
     }
 
     fn rpc_options_with_models(available_models: Vec<ModelEntry>) -> RpcOptions {
@@ -33279,6 +33327,27 @@ export default function init(pi) {
     }
 
     #[test]
+    fn rpc_model_from_entry_marks_only_fixed_reasoning_rows() {
+        let fixed = fixed_reasoning_morse_entry();
+        assert!(fixed.has_fixed_reasoning());
+        assert!(fixed.available_thinking_levels().is_empty());
+        let value = rpc_model_from_entry(&fixed);
+        assert_eq!(value["reasoning"], true);
+        assert_eq!(value["fixedReasoning"], true);
+
+        let mut opt_out = fixed.clone();
+        opt_out.compat.as_mut().unwrap().thinking_level_map = None;
+        for entry in [
+            dummy_entry("adjustable", true),
+            dummy_entry("non-reasoning", false),
+            opt_out,
+        ] {
+            assert!(!entry.has_fixed_reasoning());
+            assert!(rpc_model_from_entry(&entry).get("fixedReasoning").is_none());
+        }
+    }
+
+    #[test]
     fn rpc_model_from_entry_input_types() {
         let mut entry = dummy_entry("gpt-4o", false);
         entry.model.input = vec![InputType::Text, InputType::Image];
@@ -33803,6 +33872,147 @@ export default function init(pi) {
                 agent_session.agent.stream_options().api_key.as_deref(),
                 Some("cli-override-key")
             );
+        });
+    }
+
+    #[test]
+    fn apply_thinking_level_rejects_fixed_reasoning_without_partial_mutation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let fixed = fixed_reasoning_morse_entry();
+            let provider =
+                crate::providers::create_provider(&fixed, None).expect("Morse provider");
+            let mut stored = Session::in_memory();
+            stored.set_model_header(
+                Some(fixed.model.provider.clone()),
+                Some(fixed.model.id.clone()),
+                Some("high".to_string()),
+            );
+            stored.append_thinking_level_change("high".to_string());
+            let before_entries = serde_json::to_value(&stored.entries).unwrap();
+            let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![fixed]),
+            );
+            agent_session.agent.stream_options_mut().thinking_level = Some(ThinkingLevel::High);
+            let admission = agent_session.provider_admission_gate();
+            let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+            let shared = Arc::new(asupersync::sync::Mutex::new(
+                RpcSharedState::new_with_provider_admission(&Config::default(), admission.clone()),
+            ));
+            let cx = AgentCx::for_request();
+
+            for requested in [ThinkingLevel::Off, ThinkingLevel::Max] {
+                apply_thinking_level_for_session(
+                    Arc::clone(&session),
+                    Arc::clone(&shared),
+                    requested,
+                    &cx,
+                )
+                .await
+                .expect_err("fixed reasoning must reject effort changes");
+                admission.ensure_allowed().unwrap();
+                let guard = session.lock(&cx).await.expect("agent session");
+                assert_eq!(
+                    guard.agent.stream_options().thinking_level,
+                    Some(ThinkingLevel::High)
+                );
+                let stored = guard.session.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(stored.header.thinking_level.as_deref(), Some("high"));
+                assert_eq!(
+                    stored.effective_thinking_level_for_current_path().as_deref(),
+                    Some("high")
+                );
+                assert_eq!(serde_json::to_value(&stored.entries).unwrap(), before_entries);
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_fixed_reasoning_rejects_set_and_cycles_to_null_without_mutation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let fixed = fixed_reasoning_morse_entry();
+            let provider =
+                crate::providers::create_provider(&fixed, None).expect("Morse provider");
+            let mut stored = Session::in_memory();
+            stored.set_model_header(
+                Some(fixed.model.provider.clone()),
+                Some(fixed.model.id.clone()),
+                Some("high".to_string()),
+            );
+            stored.append_thinking_level_change("high".to_string());
+            let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![fixed.clone()]),
+            );
+            agent_session.agent.stream_options_mut().thinking_level = Some(ThinkingLevel::High);
+            let store = Arc::clone(&agent_session.session);
+            let mut options = build_test_rpc_options(&handle, temp.path().join("auth.json"));
+            options.available_models = vec![fixed];
+            let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(4);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(64);
+            let out_rx = Arc::new(Mutex::new(out_rx));
+            let server = handle
+                .spawn(async move { Box::pin(run(agent_session, options, in_rx, out_tx)).await });
+
+            let initial = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"get_state"}"#,
+                "fixed reasoning initial state",
+            )
+            .await;
+            assert_ok(&initial, "get_state");
+            assert_eq!(initial["data"]["model"]["fixedReasoning"], true);
+            assert_eq!(initial["data"]["thinkingLevel"], "high");
+            let before_entries = {
+                let cx = AgentCx::for_request();
+                let stored = store.lock(cx.cx()).await.expect("stored session");
+                serde_json::to_value(&stored.entries).unwrap()
+            };
+
+            let rejected = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"set_thinking_level","level":"off"}"#,
+                "reject fixed reasoning change",
+            )
+            .await;
+            assert_err(&rejected, "set_thinking_level");
+            let cycled = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"cycle_thinking_level"}"#,
+                "fixed reasoning cycle",
+            )
+            .await;
+            assert_ok(&cycled, "cycle_thinking_level");
+            assert_eq!(cycled.get("data"), Some(&Value::Null));
+            let unchanged = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"get_state"}"#,
+                "fixed reasoning unchanged state",
+            )
+            .await;
+            assert_ok(&unchanged, "get_state");
+            assert_eq!(unchanged["data"]["thinkingLevel"], "high");
+            assert_eq!(unchanged["data"]["model"], initial["data"]["model"]);
+            {
+                let cx = AgentCx::for_request();
+                let stored = store.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(stored.header.thinking_level.as_deref(), Some("high"));
+                assert_eq!(serde_json::to_value(&stored.entries).unwrap(), before_entries);
+            }
+            drop(in_tx);
+            server.await.expect("RPC shutdown");
         });
     }
 

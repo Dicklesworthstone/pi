@@ -673,7 +673,14 @@ fn query_funs() -> impl Iterator<Item = native::Fun<QueryData>> {
                 .into_iter()
                 .map(native::run),
         )
-        .chain(replacements.into_vec().into_iter().map(native::run))
+        // Name `D`: released compilers cannot infer it through the
+        // higher-ranked `RunPtr` signature here (#295).
+        .chain(
+            replacements
+                .into_vec()
+                .into_iter()
+                .map(native::run::<QueryData>),
+        )
 }
 
 fn tabular_value(value: &Val, tsv: bool) -> jaq_json::ValR {

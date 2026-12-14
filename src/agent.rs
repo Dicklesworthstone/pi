@@ -25148,6 +25148,13 @@ impl AgentSession {
         self.mcp_manager.clone()
     }
 
+    /// Withdraw a deferred replacement's manager without shutting down any
+    /// previously active session's transports. No prompt-time synchronization
+    /// may rediscover a second copy of this owner after activation was denied.
+    pub(crate) fn clear_mcp_manager(&mut self) {
+        self.mcp_manager = None;
+    }
+
     #[must_use]
     pub fn with_runtime_handle(mut self, runtime_handle: RuntimeHandle) -> Self {
         self.compaction_runtime = None;

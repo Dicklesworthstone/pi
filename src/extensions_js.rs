@@ -9874,7 +9874,9 @@ export default { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, Te
 
     modules.insert(
         "@mariozechner/pi-coding-agent".to_string(),
-        compressed_js_literal!(r#"
+        compressed_js_literal!(concat!(
+            include_str!("extensions_js/session_projection.js"),
+            r#"
 export const VERSION = "0.0.0";
 
 export const DEFAULT_MAX_LINES = 2000;
@@ -10032,34 +10034,10 @@ export function bashExecutionToText(msg) {
   return text;
 }
 
-export function createCustomMessage(customType, content, display, details, timestamp) {
-  return {
-    role: "custom",
-    customType,
-    content,
-    display,
-    details,
-    timestamp: new Date(timestamp).getTime(),
-  };
-}
-
-export function createBranchSummaryMessage(summary, fromId, timestamp) {
-  return {
-    role: "branchSummary",
-    summary,
-    fromId,
-    timestamp: new Date(timestamp).getTime(),
-  };
-}
-
-export function createCompactionSummaryMessage(summary, tokensBefore, timestamp) {
-  return {
-    role: "compactionSummary",
-    summary,
-    tokensBefore,
-    timestamp: new Date(timestamp).getTime(),
-  };
-}
+export {
+  createCustomMessage, createBranchSummaryMessage, createCompactionSummaryMessage,
+  sessionEntryToContextMessages, buildSessionProjection, buildSessionContext,
+};
 
 // Port of upstream messages.ts convertToLlm (gh #167 / bd-9wkml): transform
 // AgentMessages (including custom roles) into LLM-compatible messages.
@@ -10122,115 +10100,6 @@ export function serializeConversation(entries) {
   } catch {
     return String(entries ?? "");
   }
-}
-
-// Port of upstream session-manager.ts buildSessionContext (gh #167 /
-// bd-9wkml): resolve the leaf->root branch, track thinkingLevel/model along
-// the path, and apply compaction kept-entry semantics. Port-side hardening
-// beyond upstream: a corrupted parentId chain (cycle/duplicate ids) must
-// terminate instead of hanging the extension runtime.
-export function buildSessionContext(entries = [], leafId = undefined, byId = undefined) {
-  const list = Array.isArray(entries) ? entries : [];
-  let index = byId && typeof byId.get === "function" ? byId : null;
-  if (!index) {
-    index = new Map();
-    for (const entry of list) {
-      if (entry && typeof entry === "object" && typeof entry.id === "string") {
-        index.set(entry.id, entry);
-      }
-    }
-  }
-
-  // Explicit null leaf: navigated to before the first entry.
-  if (leafId === null) {
-    return { messages: [], thinkingLevel: "off", model: null };
-  }
-
-  let leaf;
-  if (leafId) leaf = index.get(leafId);
-  if (!leaf) leaf = list[list.length - 1];
-  if (!leaf) {
-    return { messages: [], thinkingLevel: "off", model: null };
-  }
-
-  // Walk from leaf to root, collecting the path (cycle-guarded).
-  const path = [];
-  const visited = new Set();
-  let current = leaf;
-  while (current) {
-    const id = typeof current.id === "string" ? current.id : null;
-    if (id !== null) {
-      if (visited.has(id)) break;
-      visited.add(id);
-    }
-    path.unshift(current);
-    current = current.parentId ? index.get(current.parentId) : undefined;
-  }
-
-  // Extract settings and find the last compaction along the path.
-  let thinkingLevel = "off";
-  let model = null;
-  let compaction = null;
-  for (const entry of path) {
-    if (!entry || typeof entry !== "object") continue;
-    if (entry.type === "thinking_level_change") {
-      thinkingLevel = entry.thinkingLevel;
-    } else if (entry.type === "model_change") {
-      model = { provider: entry.provider, modelId: entry.modelId };
-    } else if (entry.type === "message" && entry.message && entry.message.role === "assistant") {
-      model = { provider: entry.message.provider, modelId: entry.message.model };
-    } else if (entry.type === "compaction") {
-      compaction = entry;
-    }
-  }
-
-  const messages = [];
-  const appendMessage = (entry) => {
-    if (!entry || typeof entry !== "object") return;
-    if (entry.type === "message") {
-      messages.push(entry.message);
-    } else if (entry.type === "custom_message") {
-      messages.push(
-        createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp),
-      );
-    } else if (entry.type === "branch_summary" && entry.summary) {
-      messages.push(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
-    }
-  };
-
-  if (compaction) {
-    // Summary first, then kept pre-compaction entries (from firstKeptEntryId
-    // up to the compaction), then everything after the compaction. When
-    // firstKeptEntryId is missing from the pre-compaction path (degenerate
-    // corrupted session), no pre-compaction entry is kept -- matching both
-    // upstream and the Rust builder's effective output.
-    messages.push(
-      createCompactionSummaryMessage(compaction.summary, compaction.tokensBefore, compaction.timestamp),
-    );
-
-    const compactionIdx = path.findIndex((e) => e && e.type === "compaction" && e.id === compaction.id);
-
-    let foundFirstKept = false;
-    for (let i = 0; i < compactionIdx; i++) {
-      const entry = path[i];
-      if (entry && entry.id === compaction.firstKeptEntryId) {
-        foundFirstKept = true;
-      }
-      if (foundFirstKept) {
-        appendMessage(entry);
-      }
-    }
-
-    for (let i = compactionIdx + 1; i < path.length; i++) {
-      appendMessage(path[i]);
-    }
-  } else {
-    for (const entry of path) {
-      appendMessage(entry);
-    }
-  }
-
-  return { messages, thinkingLevel, model };
 }
 
 export function parseFrontmatter(text) {
@@ -10728,6 +10597,7 @@ export class SessionManager {
     const identity = this._identity();
     return identity && typeof identity.id === "string" && identity.id ? identity.id : null;
   }
+  buildSessionProjection() { return buildSessionProjection([]); }
   buildSessionContext() { return buildSessionContext([]); }
 }
 
@@ -10863,6 +10733,8 @@ export default {
   createCompactionSummaryMessage,
   convertToLlm,
   serializeConversation,
+  sessionEntryToContextMessages,
+  buildSessionProjection,
   buildSessionContext,
   parseFrontmatter,
   getMarkdownTheme,
@@ -10903,7 +10775,8 @@ export default {
   AuthStorage,
   createAgentSession,
 };
-"#)
+"#
+        ))
         .trim()
         .to_string(),
     );
@@ -29527,6 +29400,10 @@ function __pi_make_extension_ctx(ctx_payload) {
     const sessionManager = {
         getEntries: () => entries,
         getBranch: () => branch,
+        // The host has already selected the active path. Re-walking parent
+        // links would lose legacy entries without IDs or choose a sibling.
+        buildSessionProjection: () => projectSessionBranch(branch),
+        buildSessionContext: () => sessionContextFromProjection(projectSessionBranch(branch)),
         getLeafEntry: () => leafEntry,
         getSessionId: () => sessionId,
         getSessionFile: () => sessionFile,
@@ -30830,6 +30707,7 @@ if (__pi_det_cwd) {
 }
 
 "),
+            compressed_js_literal!(include_str!("extensions_js/session_projection.js")),
             compressed_js_literal!(r"try { Object.freeze(pi.process.args); } catch (_) {}
 try { Object.freeze(pi.process); } catch (_) {}
 
@@ -35128,6 +35006,8 @@ mod tests {
     /// filesystem bytes by eliminating adapter-side chunk decoding. The
     /// filesystem literal already had 311 bytes of receipt drift at 7ddfa2ac;
     /// only the two deliberately changed modules are re-pinned here.
+    /// Both the bridge and coding-agent module embed the shared session
+    /// projection used for active history and per-entry paging stats (#297).
     const JS_SOURCE_RECEIPTS: &[(&str, usize, &str)] = &[
         // Tee failures now reach idle consumers, and both cancellation callers
         // retain source cleanup ownership. Subsequent bridge updates added
@@ -35139,8 +35019,8 @@ mod tests {
         // active native codec and any backpressured write acknowledgement.
         (
             BRIDGE_RECEIPT,
-            335_382,
-            "52b538dd6a64ce207435f116bcc96e01428a11d36a41b8298208b8ee5afc4385",
+            341_339,
+            "c834d30bcddc5730bc5c72a77b98e88819420d8ac1618963ba21ce4178bf8d3e",
         ),
         // Demand-driven file reads add byte ranges and owned descriptor cleanup.
         // Incremental write acknowledgements, descriptor ownership and amortized
@@ -35223,8 +35103,8 @@ mod tests {
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
             "@mariozechner/pi-coding-agent",
-            35_556,
-            "7b5b12ab8fdd09329c596a28947243bdb59455e3cf07ad748c0ed7d6b3a2fb2d",
+            36_978,
+            "38196d886547566635901ddfb7366a8bf565c74e8cb398dbfee8c554940d25c1",
         ),
         (
             "@mariozechner/pi-tui",
@@ -36668,6 +36548,78 @@ mod tests {
                 json!(
                     "The conversation history before this point was compacted into the following summary:\n\n<summary>\nold history\n</summary>"
                 )
+            );
+        });
+    }
+
+    #[test]
+    fn context_paging_projects_entries_without_mutating_saved_history() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+                    globalThis.pagingProjection = {};
+                    (async () => {
+                        const mod = await import("@earendil-works/pi-coding-agent");
+                        const legacy = await import("@mariozechner/pi-coding-agent");
+                        const convert = mod.sessionEntryToContextMessages;
+                        const message = { role: "user", content: "keep me" };
+                        const timestamp = "1970-01-01T00:00:02Z";
+                        const systemMessage = { role: "system", content: "current" };
+                        const saved = [
+                            { type: "message", id: "1", message },
+                            { type: "message", id: "2", parentId: "1", message: { role: "system", content: "old" } },
+                            { type: "message", id: "3", parentId: "2", message: { role: "assistant", content: [] } },
+                            { type: "compaction", id: "4", parentId: "3", timestamp, firstKeptEntryId: "1",
+                              summary: "earlier", tokensBefore: 210, systemMessage },
+                            { type: "context_edit", id: "5", parentId: "4", targetId: "1", replacement: null },
+                            { type: "context_edit", id: "6", parentId: "5", targetId: "3", replacement: { content: "new" } },
+                        ];
+                        const before = JSON.stringify(saved);
+                        const projection = mod.buildSessionProjection(saved);
+                        const missing = ["system", "user", "assistant", "toolResult"].map(role =>
+                            convert({ type: "message", message: { role, content: null } })[0].content
+                        );
+                        globalThis.pagingProjection = {
+                            identity: convert(saved[0])[0] === message &&
+                                legacy.default.sessionEntryToContextMessages(saved[0])[0] === message &&
+                                projection.entries[1].sourceEntry === saved[0],
+                            missing,
+                            other: [
+                                { type: "custom", data: "state" },
+                                { type: "branch_summary", summary: "" },
+                                { type: "branch_summary", summary: "branch", fromId: "root", timestamp },
+                                { type: "custom_message", customType: "note", display: false, details: { n: 5 }, timestamp },
+                            ].flatMap(convert),
+                            messages: projection.messages,
+                            counts: projection.entries.map(e => e.messages.length),
+                            unchanged: JSON.stringify(saved) === before,
+                        };
+                    })().catch(e => { globalThis.pagingProjection.error = String(e); });
+                    "#,
+                )
+                .await
+                .expect("schedule projection");
+            drain_until_idle(&runtime, &clock).await;
+            assert_eq!(
+                get_global_json(&runtime, "pagingProjection").await,
+                json!({
+                    "identity": true, "unchanged": true, "missing": ["", [], [], []],
+                    "other": [
+                        {"role":"branchSummary", "summary":"branch", "fromId":"root", "timestamp":2000},
+                        {"role":"custom", "customType":"note", "display":false, "details":{"n":5}, "timestamp":2000, "content":[]}
+                    ],
+                    "messages": [
+                        {"role":"system", "content":"current"},
+                        {"role":"compactionSummary", "summary":"earlier", "tokensBefore":210, "timestamp":2000},
+                        {"role":"assistant","content":[{"type":"text","text":"new"}]}
+                    ],
+                    "counts": [2, 0, 1, 0, 0]
+                })
             );
         });
     }

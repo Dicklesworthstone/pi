@@ -1071,6 +1071,13 @@ impl ExtensionContextUsage {
 /// Minimal session access for extensions (hostcalls).
 #[async_trait]
 pub trait ExtensionSession: Send + Sync {
+    /// Make lazy session history available before extension reads. Implementors
+    /// that already retain complete history need no preparation. Failures must
+    /// propagate to the caller instead of masquerading as an empty transcript.
+    async fn prepare_history(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn get_state(&self) -> Value;
     async fn get_messages(&self) -> Vec<SessionMessage>;
     async fn get_entries(&self) -> Vec<Value>;
@@ -21796,6 +21803,20 @@ async fn dispatch_hostcall_session_fast_ref(
     };
 
     let opcode = parse_session_opcode_atom(op);
+    if matches!(
+        opcode,
+        Some(
+            CommonHostcallOpcode::SessionGetMessages
+                | CommonHostcallOpcode::SessionGetEntries
+                | CommonHostcallOpcode::SessionGetBranch
+        )
+    ) && let Err(err) = session.prepare_history().await
+    {
+        return HostcallOutcome::Error {
+            code: err.hostcall_error_code().to_string(),
+            message: err.to_string(),
+        };
+    }
     let invalidate_ctx_cache = matches!(
         opcode,
         Some(
@@ -24170,6 +24191,16 @@ async fn dispatch_hostcall_session_ref(
         };
     };
 
+    if matches!(
+        op_kind,
+        SessionHostcallOp::GetMessages | SessionHostcallOp::GetEntries | SessionHostcallOp::GetBranch
+    ) && let Err(err) = session.prepare_history().await
+    {
+        return HostcallOutcome::Error {
+            code: err.hostcall_error_code().to_string(),
+            message: err.to_string(),
+        };
+    }
     let invalidate_ctx_cache = matches!(
         op_kind,
         SessionHostcallOp::AppendMessage

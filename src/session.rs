@@ -2861,6 +2861,20 @@ fn current_path_thinking_level(session: &Session) -> Option<String> {
 
 #[async_trait]
 impl ExtensionSession for SessionHandle {
+    async fn prepare_history(&self) -> Result<()> {
+        let cx = AgentCx::for_current_or_request();
+        let mut session = self
+            .0
+            .lock(cx.cx())
+            .await
+            .map_err(|error| Error::session(format!("Failed to lock session history: {error}")))?;
+        session.ensure_source_integrity("read extension history")?;
+        // Recovery tools need the complete active ancestry after fast resume.
+        // Hydrate once in memory, preserving the selected leaf and pending
+        // entries. Reads must never repair or upgrade the persisted source.
+        session.ensure_full_v2_hydration(false)
+    }
+
     async fn get_state(&self) -> Value {
         let cx = AgentCx::for_current_or_request();
         let Ok(session) = self.0.lock(cx.cx()).await else {
@@ -5831,6 +5845,11 @@ impl Session {
         let previous_mode = self.v2_resume_mode;
         let (fully_hydrated, diagnostics, rehydration_source) =
             self.load_full_v2_rehydration(&v2_root, allow_sidecar_repair)?;
+        if fully_hydrated.header.id != self.header.id {
+            return Err(Error::session(
+                "V2 rehydration source session ID does not match the in-memory session ID",
+            ));
+        }
         if !diagnostics.skipped_entries.is_empty() || !diagnostics.orphaned_parent_links.is_empty()
         {
             tracing::error!(
@@ -15715,6 +15734,170 @@ mod tests {
         assert!(diagnostics.skipped_entries.is_empty());
         assert!(diagnostics.orphaned_parent_links.is_empty());
         (partial, store)
+    }
+
+    #[test]
+    fn extension_history_preparation_hydrates_v2_once_without_writing_sources() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (mut partial, store) = partial_share_fixture(root.path());
+        let pending = partial.append_message(make_test_message("pending-extension-history"));
+        let header_before = serde_json::to_value(&partial.header).unwrap();
+        let autosave_before = format!("{:?}", partial.autosave_metrics());
+        let source_bytes: Vec<_> = [
+            partial.path.clone().expect("JSONL source"),
+            store.index_file_path(),
+            store.segment_file_path(1),
+            store.root_dir().join("manifest.json"),
+            v2_source_state_path(store.root_dir()),
+        ]
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).expect("source artifact");
+            (path, bytes)
+        })
+        .collect();
+        let handle = SessionHandle(Arc::new(AsyncMutex::new(partial)));
+
+        run_async(async {
+            handle
+                .prepare_history()
+                .await
+                .expect("complete extension history");
+            let entries = handle.get_entries().await;
+            let branch = handle.get_branch().await;
+            assert_eq!(entries.len(), 5, "all branches and the pending entry survive");
+            assert!(
+                entries.iter().any(|entry| {
+                    entry["message"]["content"] == "unselected-private-branch"
+                })
+            );
+            assert_eq!(
+                branch
+                    .iter()
+                    .map(|entry| entry["message"]["content"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "share-ancestor-sentinel",
+                    "selected-prefix-sentinel",
+                    "selected-tip /private/share-workspace ghp_abcdefghijklmnopqrstuvwxyz",
+                    "pending-extension-history",
+                ],
+            );
+            assert_eq!(handle.get_messages().await.len(), 4);
+            {
+                let mut session = handle.0.try_lock().unwrap();
+                assert!(!session.v2_partial_hydration);
+                assert_eq!(session.v2_resume_mode, Some(V2OpenMode::Full));
+                assert_eq!(session.leaf_id(), Some(pending.as_str()));
+                assert_eq!(serde_json::to_value(&session.header).unwrap(), header_before);
+                assert_eq!(format!("{:?}", session.autosave_metrics()), autosave_before);
+                assert_eq!(session.persisted_entry_count.load(Ordering::SeqCst), 4);
+
+                // Once hydrated, later hooks do not need the archive again.
+                // Remove its in-memory locators without touching source files.
+                session.path = None;
+                session.v2_sidecar_root = None;
+            }
+            handle
+                .prepare_history()
+                .await
+                .expect("reuse complete history");
+            assert_eq!(handle.get_entries().await, entries);
+            assert_eq!(handle.get_branch().await, branch);
+        });
+        for (path, bytes) in source_bytes {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn extension_history_preparation_preserves_root_and_older_leaf_selections() {
+        for select_root in [false, true] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let (mut partial, _store) = partial_share_fixture(root.path());
+            let selected = partial.leaf_id().unwrap().to_string();
+            partial.append_message(make_test_message("newer unselected entry"));
+            if select_root {
+                partial.reset_leaf();
+            } else {
+                assert!(partial.navigate_to(&selected));
+            }
+            let leaf_before = partial.leaf_id.clone();
+            let header_before = serde_json::to_value(&partial.header).unwrap();
+            let handle = SessionHandle(Arc::new(AsyncMutex::new(partial)));
+            run_async(async {
+                handle
+                    .prepare_history()
+                    .await
+                    .expect("hydrate selected branch");
+                let branch = handle.get_branch().await;
+                if select_root {
+                    assert!(branch.is_empty(), "root selection has no active entries");
+                } else {
+                    assert_eq!(branch.len(), 3);
+                    assert_eq!(branch.last().unwrap()["id"], selected);
+                    assert_eq!(branch[0]["message"]["content"], "share-ancestor-sentinel");
+                }
+                assert_eq!(handle.get_entries().await.len(), 5);
+                let session = handle.0.try_lock().unwrap();
+                assert_eq!(session.leaf_id, leaf_before);
+                assert_eq!(serde_json::to_value(&session.header).unwrap(), header_before);
+            });
+        }
+    }
+
+    #[test]
+    fn extension_history_preparation_rejects_corrupt_or_replaced_sources() {
+        for replaced in [false, true] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let (mut partial, store) = partial_share_fixture(root.path());
+            partial.append_message(make_test_message("pending entry must survive failure"));
+            let path = partial.path.clone().expect("JSONL source");
+            let mut changed = std::fs::read_to_string(&path).expect("source bytes");
+            if replaced {
+                let (header, tail) = changed.split_once('\n').unwrap();
+                let mut header: Value = serde_json::from_str(header).unwrap();
+                header["id"] = serde_json::json!("different-session");
+                changed = format!("{header}\n{tail}");
+            } else {
+                changed.push_str("BROKEN_UNLOADED_ROW\n");
+            }
+            std::fs::write(&path, &changed).expect("external source change");
+            let source_state = v2_source_state_path(store.root_dir());
+            let state_before = std::fs::read(&source_state).expect("V2 source state");
+            let view_before = serde_json::to_value((
+                &partial.header,
+                &partial.entries,
+                &partial.leaf_id,
+                partial.persisted_entry_count.load(Ordering::SeqCst),
+            ))
+            .unwrap();
+            let autosave_before = format!("{:?}", partial.autosave_metrics());
+            let handle = SessionHandle(Arc::new(AsyncMutex::new(partial)));
+            let error = run_async(handle.prepare_history())
+                .expect_err("unavailable complete history must not become a partial success");
+            let expected = if replaced {
+                "source session ID does not match"
+            } else {
+                "V2 rehydration failed"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+            assert_eq!(std::fs::read(source_state).unwrap(), state_before);
+            let session = handle.0.try_lock().unwrap();
+            assert_eq!(
+                serde_json::to_value((
+                    &session.header,
+                    &session.entries,
+                    &session.leaf_id,
+                    session.persisted_entry_count.load(Ordering::SeqCst),
+                ))
+                .unwrap(),
+                view_before,
+            );
+            assert_eq!(format!("{:?}", session.autosave_metrics()), autosave_before);
+            assert!(session.v2_partial_hydration);
+        }
     }
 
     #[test]

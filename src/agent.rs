@@ -23473,6 +23473,10 @@ impl AgentExtensionSession {
 
 #[async_trait]
 impl crate::extensions::ExtensionSession for AgentExtensionSession {
+    async fn prepare_history(&self) -> Result<()> {
+        <SessionHandle as crate::extensions::ExtensionSession>::prepare_history(&self.handle).await
+    }
+
     async fn get_state(&self) -> Value {
         let (steering_mode, follow_up_mode) = self.current_queue_modes();
         let mut state =

@@ -305,7 +305,10 @@ impl Tool for ExtensionToolWrapper {
     ) -> Result<ToolOutput> {
         let mut context = Arc::clone(&self.ctx_payload);
         if let Some(manager) = self.manager.upgrade() {
-            context = manager.tool_context(context).await;
+            context = manager
+                .tool_context(context)
+                .await
+                .map_err(|err| Error::tool(self.name(), err.to_string()))?;
         }
         let result = self
             .runtime

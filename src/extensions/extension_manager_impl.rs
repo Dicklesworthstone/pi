@@ -4670,7 +4670,7 @@ impl ExtensionManager {
             }
         } else {
             context.await
-        };
+        }?;
         drop(snapshot);
         runtime
             .execute_interaction_with_abort(interaction, Arc::new(context), timeout_ms, abort)
@@ -4701,7 +4701,7 @@ impl ExtensionManager {
             }
         } else {
             context.await
-        };
+        }?;
         drop(snapshot);
 
         let normalized_name = normalize_command(command_name);
@@ -5394,7 +5394,7 @@ impl ExtensionManager {
     ///
     /// This is extracted so that it can be called once and the result cached
     /// across multiple rapid-fire event dispatches.
-    async fn build_ctx_payload(snap: &RegistrySnapshot) -> Value {
+    async fn build_ctx_payload(snap: &RegistrySnapshot) -> Result<Value> {
         let has_ui = snap.has_ui;
         let session = snap.session.clone();
         let cwd_override = snap.cwd.clone();
@@ -5433,6 +5433,7 @@ impl ExtensionManager {
         }
 
         if let Some(session) = session {
+            session.prepare_history().await?;
             let state = session.get_state().await;
             let entries = session.get_entries().await;
             let branch = session.get_branch().await;
@@ -5492,14 +5493,15 @@ impl ExtensionManager {
             ctx.insert("systemPrompt".into(), Value::String(prompt.to_string()));
         }
 
-        Value::Object(ctx)
+        Ok(Value::Object(ctx))
     }
 
     /// Tool registrations live across many turns. Resolve the live branch
     /// here, without retaining a session or cloning the whole session tree.
-    pub(crate) async fn tool_context(&self, mut payload: Arc<Value>) -> Arc<Value> {
+    pub(crate) async fn tool_context(&self, mut payload: Arc<Value>) -> Result<Arc<Value>> {
         let snapshot = self.read_snapshot();
         if let Some(session) = &snapshot.session {
+            session.prepare_history().await?;
             let branch = session.get_branch().await;
             if let Some(ctx) = Arc::make_mut(&mut payload).as_object_mut() {
                 ctx.insert("sessionBranch".into(), Value::Array(branch));
@@ -5509,7 +5511,7 @@ impl ExtensionManager {
                 );
             }
         }
-        payload
+        Ok(payload)
     }
 
     /// Obtain the context payload, using the cache when the generation matches.
@@ -5545,7 +5547,7 @@ impl ExtensionManager {
         // Rebuild directly from the snapshot to avoid cloning the full
         // model-registry map on cache misses.
         let snap = self.read_snapshot();
-        let payload = Arc::new(Self::build_ctx_payload(&snap).await);
+        let payload = Arc::new(Self::build_ctx_payload(&snap).await?);
         drop(snap);
 
         // Store in cache (best-effort; if another thread updated generation
@@ -5662,7 +5664,7 @@ impl ExtensionManager {
                     actions.refresh_model_catalog()?;
                 }
                 let snapshot = self.read_snapshot();
-                let mut payload = Self::build_ctx_payload(&snapshot).await;
+                let mut payload = Self::build_ctx_payload(&snapshot).await?;
                 // Keep request-specific schemas and usage out of the cache.
                 // Mutate before sharing, without cloning the session history.
                 if let Some(request) = request {

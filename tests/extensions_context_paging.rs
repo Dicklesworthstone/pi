@@ -20,6 +20,139 @@ async fn observed_history(manager: &ExtensionManager) -> Value {
     serde_json::from_str(response["display"].as_str().unwrap()).unwrap()
 }
 
+async fn read_paging_archive(manager: &ExtensionManager, route: u8) -> pi::error::Result<Value> {
+    match route {
+        0 => manager.execute_command("archive", "", 5000).await,
+        1 => manager
+            .dispatch_event_with_response(
+                ExtensionEventName::Context,
+                Some(json!({"messages": []})),
+                5000,
+            )
+            .await
+            .map(|response| {
+                let response = response.expect("context response");
+                json!(
+                    response["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|message| message["content"].clone())
+                        .collect::<Vec<_>>()
+                )
+            }),
+        _ => {
+            let tools = pi::extension_tools::collect_extension_tool_wrappers(manager, json!({}))
+                .await?;
+            tools
+                .iter()
+                .find(|tool| tool.name() == "archive_read")
+                .unwrap()
+                .execute("archive-call", json!({}), None)
+                .await
+                .map(|output| output.details.expect("archive entries"))
+        }
+    }
+}
+
+#[test]
+fn context_paging_recovers_lazy_history_and_propagates_source_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = pi::extensions::safe_canonicalize(temp.path());
+    let entry = cwd.join("archive.mjs");
+    std::fs::write(
+        &entry,
+        r#"
+        export default function(pi) {
+            const archive = ctx => ctx.sessionManager.getBranch().map(entry => entry.message.content);
+            pi.registerCommand("archive", { handler: (_args, ctx) => archive(ctx) });
+            pi.registerTool({ name: "archive_read", description: "Read saved history",
+                parameters: { type: "object", properties: {} },
+                execute: async (_id, _input, _signal, _update, ctx) => ({ content: [], details: archive(ctx) }) });
+            pi.on("context", (_event, ctx) => ({ messages: ctx.sessionManager.buildSessionProjection().messages }));
+        }
+    "#,
+    )
+    .unwrap();
+    let spec = JsExtensionLoadSpec::from_entry_path(&entry).unwrap();
+    let source = cwd.join("resume.jsonl");
+    let mut seed = Session::create_with_dir(Some(cwd.clone()));
+    seed.path = Some(source.clone());
+    let ancestor = seed.append_message(SessionMessage::User {
+        content: UserContent::Text("old recoverable request".into()),
+        timestamp: Some(1),
+    });
+    seed.append_message(SessionMessage::User {
+        content: UserContent::Text("unselected sibling".into()),
+        timestamp: Some(2),
+    });
+    assert!(seed.navigate_to(&ancestor));
+    seed.append_message(SessionMessage::User {
+        content: UserContent::Text("recent selected request".into()),
+        timestamp: Some(3),
+    });
+    let manager = ExtensionManager::new();
+    manager.set_cwd(cwd.display().to_string());
+    let config = PiJsRuntimeConfig {
+        cwd: cwd.display().to_string(),
+        disk_cache_dir: None,
+        ..Default::default()
+    };
+    let tools = Arc::new(ToolRegistry::new(&[], &cwd, None));
+    common::run_async(async move {
+        seed.save().await.unwrap();
+        let store = pi::session::create_v2_sidecar_from_jsonl(&source).unwrap();
+        let source_before = std::fs::read(&source).unwrap();
+        let runtime = JsExtensionRuntimeHandle::start(config, tools, manager.clone())
+            .await
+            .unwrap();
+        manager.set_js_runtime(runtime);
+        manager.load_js_extensions(vec![spec]).await.unwrap();
+        for corrupt in [false, true] {
+            if corrupt {
+                let mut bytes = source_before.clone();
+                bytes.extend_from_slice(b"BROKEN_UNLOADED_ROW\n");
+                std::fs::write(&source, bytes).unwrap();
+            }
+            for route in 0..3 {
+                let (mut partial, _) = Session::open_from_v2(
+                    &store,
+                    seed.header.clone(),
+                    pi::session::V2OpenMode::Tail(1),
+                )
+                .unwrap();
+                partial.path = Some(source.clone());
+                assert_eq!(partial.entries.len(), 1, "fixture must use lazy resume");
+                manager.set_session(Arc::new(SessionHandle(Arc::new(
+                    asupersync::sync::Mutex::new(partial),
+                ))));
+                let result = read_paging_archive(&manager, route).await;
+                if corrupt {
+                    let error =
+                        result.expect_err("history read must not succeed with a partial archive");
+                    assert!(
+                        error.to_string().contains("V2 rehydration failed"),
+                        "route {route}: {error}",
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap(),
+                        json!(["old recoverable request", "recent selected request"]),
+                        "route {route}",
+                    );
+                    assert_eq!(std::fs::read(&source).unwrap(), source_before);
+                }
+            }
+        }
+        assert!(
+            std::fs::read(&source)
+                .unwrap()
+                .ends_with(b"BROKEN_UNLOADED_ROW\n")
+        );
+        assert!(manager.shutdown(Duration::from_secs(5)).await);
+    });
+}
+
 #[test]
 fn context_paging_lifecycle_observes_appends_and_selected_branch() {
     let temp = tempfile::tempdir().unwrap();

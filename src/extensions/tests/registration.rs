@@ -1125,6 +1125,85 @@ fn session_set_name_and_get_name() {
 }
 
 #[test]
+fn session_history_hostcalls_prepare_lazy_history_and_reject_incomplete_reads() {
+    run_async(async {
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("history.jsonl");
+        let mut seed =
+            crate::session::Session::create_with_dir(Some(directory.path().to_path_buf()));
+        seed.path = Some(source.clone());
+        for text in ["archive ancestor", "loaded tail"] {
+            seed.append_message(SessionMessage::User {
+                content: crate::model::UserContent::Text(text.to_string()),
+                timestamp: Some(1),
+            });
+        }
+        seed.save().await.unwrap();
+        let store = crate::session::create_v2_sidecar_from_jsonl(&source).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let manager = extension_manager_no_persisted_permissions();
+        for corrupt in [false, true] {
+            if corrupt {
+                let mut bytes = original.clone();
+                bytes.extend_from_slice(b"BROKEN_UNLOADED_ROW\n");
+                std::fs::write(&source, bytes).unwrap();
+            }
+            for fast in [false, true] {
+                for op in ["get_messages", "get_entries", "get_branch"] {
+                    let (mut partial, _) = crate::session::Session::open_from_v2(
+                        &store,
+                        seed.header.clone(),
+                        crate::session::V2OpenMode::Tail(1),
+                    )
+                    .unwrap();
+                    partial.path = Some(source.clone());
+                    assert_eq!(partial.entries.len(), 1);
+                    manager.set_session(Arc::new(crate::session::SessionHandle(Arc::new(
+                        asupersync::sync::Mutex::new(partial),
+                    ))));
+                    let params = json!({});
+                    let outcome = if fast {
+                        dispatch_hostcall_session_fast_ref(&manager, op, &params, None).await
+                    } else {
+                        dispatch_hostcall_session_ref("history", &manager, op, &params, None).await
+                    };
+                    match outcome {
+                        HostcallOutcome::Success(value) => {
+                            assert!(
+                                !corrupt,
+                                "{op} returned partial history after corruption",
+                            );
+                            let entries = value.as_array().unwrap();
+                            assert_eq!(entries.len(), 2);
+                            let first = if op == "get_messages" {
+                                &entries[0]
+                            } else {
+                                &entries[0]["message"]
+                            };
+                            assert_eq!(first["content"], "archive ancestor");
+                        }
+                        HostcallOutcome::Error { message, .. } => {
+                            assert!(
+                                corrupt && message.contains("V2 rehydration failed"),
+                                "{op}: {message}",
+                            );
+                        }
+                        HostcallOutcome::StreamChunk { .. } => {
+                            panic!("history must not stream partial rows");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            std::fs::read(&source)
+                .unwrap()
+                .ends_with(b"BROKEN_UNLOADED_ROW\n")
+        );
+    });
+}
+
+#[test]
 fn session_set_name_invalidates_ctx_cache_generation() {
     asupersync::test_utils::run_test(|| async {
         let manager = ExtensionManager::new();

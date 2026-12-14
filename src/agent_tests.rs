@@ -6144,9 +6144,12 @@ mod tests {
 
     async fn observe_dispatched_context_usage(agent: &Agent, messages: &[Message]) -> Value {
         let observed = agent
-            .dispatch_context_event(messages, None)
+            .dispatch_context_event(messages, &[], None, None)
             .await
             .expect("context hook observation");
+        let std::ops::ControlFlow::Continue(observed) = observed else {
+            panic!("context usage observer must not abort the turn");
+        };
         observed_context_usage(&observed)
     }
 

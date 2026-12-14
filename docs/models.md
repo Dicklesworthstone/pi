@@ -340,6 +340,28 @@ With `MORSE_API_KEY` configured, the same command lists models available to
 your account. Select a returned ID with `pi --provider morse --model <id>`.
 Inference uses the API key. [Morse model catalog](https://trymorse.ai/inference/docs/models)
 
+To use the discovered models' capabilities in subsequent sessions, persist the
+catalog:
+
+```bash
+pi --fetch-models morse --refresh-models --persist-models
+```
+
+The generated catalog retains chat models' text/image input support, context
+and output limits, tool availability, and advertised reasoning efforts. Morse
+can serve a model at several privacy tiers with different capabilities. Pi uses
+the smallest advertised token limits and input types supported across those
+tiers, since a model selection does not pin a particular tier. Explicit
+`models.json` settings remain authoritative over discovered capabilities.
+Discovered output limits reduce the default request budget when necessary, but
+do not raise it above the preset's 16,384 tokens: Morse reserves credit for the
+requested output budget. Set a model's `maxTokens` explicitly in `models.json`
+to opt into a larger budget supported by that model and route.
+
+Thinking `off` sends `reasoning_effort: "none"` to Morse; omitting this field
+would select the model's default. Assistant reasoning is retained across tool
+continuations only when it belongs to the same provider, API, and model.
+
 ## Bundled Provider Registry
 
 The canonical list of bundled providers, aliases, auth environment keys, and

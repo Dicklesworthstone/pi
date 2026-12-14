@@ -748,6 +748,8 @@ pub(crate) struct PersistedFetchedProvider {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedFetchedModel {
     pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capabilities: Option<FetchedModelCapabilities>,
     #[serde(
         default,
         rename = "reasoningLevels",
@@ -772,6 +774,22 @@ pub(crate) struct PersistedFetchedModel {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) service_tiers: Option<Vec<ServiceTier>>,
+}
+
+/// Provider-advertised model capabilities, without any routing or credentials.
+/// Missing fields retain bundled metadata and defaults, subject to advertised
+/// limits that may require a smaller output budget.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct FetchedModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) input: Option<Vec<InputType>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_tools: Option<bool>,
 }
 
 fn deserialize_fetched_providers<'de, D>(
@@ -4150,6 +4168,33 @@ fn apply_fetched_models(
             entry.clone_from(existing);
         }
         if let Some(discovered) = advertised.get(&key) {
+            if let Some(input) = &discovered.input {
+                let input_types = parse_input_types(input);
+                if !input_types.is_empty() {
+                    entry.model.input = input_types;
+                }
+            }
+            if let Some(context_window) = discovered.context_window {
+                entry.model.context_window = context_window;
+            }
+            if let Some(max_tokens) = discovered.max_tokens {
+                entry.model.max_tokens = max_tokens;
+            }
+            if discovered.context_window.is_some() || discovered.max_tokens.is_some() {
+                // A smaller advertised context also constrains an inherited
+                // output default. Manual overrides are applied afterward.
+                entry.model.max_tokens = entry.model.max_tokens.min(entry.model.context_window);
+            }
+            if let Some(supports_tools) = discovered
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.supports_tools)
+            {
+                entry
+                    .compat
+                    .get_or_insert_with(CompatConfig::default)
+                    .supports_tools = Some(supports_tools);
+            }
             if let Some(tiers) = &discovered.service_tiers {
                 entry
                     .compat
@@ -5660,27 +5705,50 @@ fn load_fetched_models_config(
             return None;
         }
 
+        // The registry's max_tokens is also the default request budget. Morse
+        // reserves credit for that whole budget, so discovering a larger model
+        // limit must not silently raise the preset's existing output budget.
+        // Explicit models.json overrides are applied after this generated layer.
+        let default_output_budget = if canonical_provider_id(&provider) == Some("morse") {
+            provider_routing_defaults(&provider).map(|defaults| defaults.max_tokens)
+        } else {
+            None
+        };
         let models = fetched
             .models
             .into_iter()
-            .map(|model| ModelConfig {
-                service_tiers: model.service_tiers,
-                reasoning: model.reasoning_levels.as_ref().map(|levels| {
-                    levels
-                        .iter()
-                        .any(|level| *level != crate::model::ThinkingLevel::Off)
-                }),
-                thinking_level_map: model
-                    .reasoning_levels
-                    .as_deref()
-                    .map(|levels| fetched_thinking_level_map(levels, model.reasoning_required)),
-                compat: Some(CompatConfig {
-                    reasoning_effort_map: model.reasoning_effort_map,
-                    reasoning_required: model.reasoning_required,
-                    ..CompatConfig::default()
-                }),
-                id: model.id,
-                ..ModelConfig::default()
+            .map(|model| {
+                let capabilities = model.capabilities.unwrap_or_default();
+                ModelConfig {
+                    input: capabilities.input.map(|input| {
+                        input
+                            .into_iter()
+                            .map(|kind| kind.as_str().to_string())
+                            .collect()
+                    }),
+                    context_window: capabilities.context_window,
+                    max_tokens: capabilities.max_tokens.map(|limit| {
+                        default_output_budget.map_or(limit, |budget| limit.min(budget))
+                    }),
+                    service_tiers: model.service_tiers,
+                    reasoning: model.reasoning_levels.as_ref().map(|levels| {
+                        levels
+                            .iter()
+                            .any(|level| *level != crate::model::ThinkingLevel::Off)
+                    }),
+                    thinking_level_map: model
+                        .reasoning_levels
+                        .as_deref()
+                        .map(|levels| fetched_thinking_level_map(levels, model.reasoning_required)),
+                    compat: Some(CompatConfig {
+                        supports_tools: capabilities.supports_tools,
+                        reasoning_effort_map: model.reasoning_effort_map,
+                        reasoning_required: model.reasoning_required,
+                        ..CompatConfig::default()
+                    }),
+                    id: model.id,
+                    ..ModelConfig::default()
+                }
             })
             .collect();
         Some((
@@ -5802,6 +5870,34 @@ pub(crate) fn validate_persisted_fetched_catalog(
             )));
         }
         for model in &fetched.models {
+            if let Some(capabilities) = &model.capabilities {
+                if let Some(input) = &capabilities.input
+                    && (input.is_empty()
+                        || input.len() > 4
+                        || input
+                            .iter()
+                            .enumerate()
+                            .any(|(index, kind)| input[..index].contains(kind)))
+                {
+                    return Err(Error::config(
+                        "Generated model inputs must contain one to four distinct recognized types",
+                    ));
+                }
+                if capabilities.context_window == Some(0) || capabilities.max_tokens == Some(0) {
+                    return Err(Error::config(
+                        "Generated model context and output limits must be positive",
+                    ));
+                }
+                if capabilities
+                    .context_window
+                    .zip(capabilities.max_tokens)
+                    .is_some_and(|(context, output)| output > context)
+                {
+                    return Err(Error::config(
+                        "Generated model output limit cannot exceed its context window",
+                    ));
+                }
+            }
             if let Some(tiers) = &model.service_tiers
                 && (tiers.len() > ServiceTier::ALL.len()
                     || tiers
@@ -9228,6 +9324,74 @@ mod tests {
     }
 
     #[test]
+    fn generated_model_capabilities_are_bounded_and_cannot_supply_config() {
+        let catalog = |capabilities: serde_json::Value| {
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA,
+                "providers": {"morse": {
+                    "routeFingerprint": format!("sha256:{}", "0".repeat(64)),
+                    "fetchedAtUnixMs": 1,
+                    "models": [{"id": "chat-model", "capabilities": capabilities}]
+                }}
+            })
+            .to_string()
+        };
+        for capabilities in [
+            serde_json::json!({"input": []}),
+            serde_json::json!({"input": ["text", "text"]}),
+            serde_json::json!({"input": ["text", "image", "audio", "video", "text"]}),
+            serde_json::json!({"input": ["unknown"]}),
+            serde_json::json!({"input": "image"}),
+            serde_json::json!({"contextWindow": 0}),
+            serde_json::json!({"maxTokens": 0}),
+            serde_json::json!({"contextWindow": -1}),
+            serde_json::json!({"maxTokens": 1.5}),
+            serde_json::json!({"contextWindow": 4_294_967_296_u64}),
+            serde_json::json!({"contextWindow": 8192, "maxTokens": 16384}),
+            serde_json::json!({"supportsTools": "false"}),
+            serde_json::json!({"baseUrl": "https://untrusted.example/v1"}),
+            serde_json::json!({"headers": {"Authorization": "must-not-be-accepted"}}),
+            serde_json::json!({"compat": {"supportsTools": true}}),
+            serde_json::json!({"apiKey": "must-not-be-accepted"}),
+        ] {
+            assert!(
+                parse_persisted_fetched_catalog(&catalog(capabilities.clone())).is_err(),
+                "invalid generated capabilities: {capabilities}"
+            );
+        }
+
+        let valid = parse_persisted_fetched_catalog(&catalog(serde_json::json!({
+            "input": ["text", "image", "audio", "video"],
+            "contextWindow": 32768,
+            "maxTokens": 8192,
+            "supportsTools": false
+        })))
+        .expect("bounded capability metadata");
+        let capabilities = valid.providers["morse"].models[0]
+            .capabilities
+            .as_ref()
+            .expect("persisted capabilities");
+        assert_eq!(
+            capabilities.input,
+            Some(vec![
+                InputType::Text,
+                InputType::Image,
+                InputType::Audio,
+                InputType::Video
+            ])
+        );
+        assert_eq!(capabilities.context_window, Some(32768));
+        assert_eq!(capabilities.max_tokens, Some(8192));
+        assert_eq!(capabilities.supports_tools, Some(false));
+        let encoded = serde_json::to_string(&valid).expect("serialize capabilities");
+        let reopened = parse_persisted_fetched_catalog(&encoded).expect("read capabilities");
+        assert_eq!(
+            reopened.providers["morse"].models[0].capabilities.as_ref(),
+            Some(capabilities)
+        );
+    }
+
+    #[test]
     fn model_catalog_discovery_rejects_custom_provider_without_explicit_endpoint() {
         let dir = tempdir().expect("tempdir");
         let models_path = dir.path().join("models.json");
@@ -9616,6 +9780,173 @@ mod tests {
         assert!(
             registry.find("openai", "gpt-4o").is_none(),
             "models absent from the live membership must not be reintroduced"
+        );
+    }
+
+    #[test]
+    fn fetched_capabilities_overlay_known_models_and_populate_new_models() {
+        let (dir, auth) = test_auth_storage();
+        let baseline = ModelRegistry::load(&auth, None);
+        let models_path = dir.path().join("models.json");
+        let route = resolve_model_catalog_provider_config("openai", &models_path)
+            .expect("resolve OpenAI route")
+            .expect("built-in OpenAI route");
+        let mut provider = fetched_provider_json(
+            "openai",
+            &route,
+            &["gpt-5.6", "gpt-4o", "new-live-model"],
+        );
+        let advertised = serde_json::json!({
+            "input": ["text"],
+            "contextWindow": 32768,
+            "maxTokens": 8192,
+            "supportsTools": false
+        });
+        provider["models"][0]["capabilities"] = advertised.clone();
+        provider["models"][2]["capabilities"] = advertised;
+        std::fs::write(
+            fetched_models_path(&models_path),
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA, "providers": {"openai": provider}
+            })
+            .to_string(),
+        )
+        .expect("write advertised capabilities");
+
+        let registry = ModelRegistry::load(&auth, Some(models_path));
+        assert_eq!(registry.error(), None);
+        for id in ["gpt-5.6", "new-live-model"] {
+            let entry = registry.find("openai", id).expect("discovered model");
+            assert_eq!(entry.model.input, vec![InputType::Text]);
+            assert_eq!(entry.model.context_window, 32768);
+            assert_eq!(entry.model.max_tokens, 8192);
+            assert_eq!(
+                entry.compat.as_ref().and_then(|compat| compat.supports_tools),
+                Some(false)
+            );
+        }
+        for id in ["gpt-5.6", "gpt-4o"] {
+            let mut expected = baseline.find("openai", id).expect("known model");
+            if id == "gpt-5.6" {
+                expected.model.input = vec![InputType::Text];
+                expected.model.context_window = 32768;
+                expected.model.max_tokens = 8192;
+                expected
+                    .compat
+                    .get_or_insert_with(CompatConfig::default)
+                    .supports_tools = Some(false);
+            }
+            let actual = registry.find("openai", id).expect("preserved model");
+            assert_eq!(
+                serde_json::to_value(&actual.model).expect("discovered model"),
+                serde_json::to_value(&expected.model).expect("expected model"),
+                "unadvertised model metadata must survive: {id}"
+            );
+            assert_eq!(
+                serde_json::to_value(&actual.compat).expect("discovered compat"),
+                serde_json::to_value(&expected.compat).expect("expected compat"),
+                "unadvertised transport metadata must survive: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetched_partial_limits_constrain_inherited_output_budgets() {
+        let (dir, auth) = test_auth_storage();
+        let baseline = ModelRegistry::load(&auth, None);
+        let models_path = dir.path().join("models.json");
+        let route = resolve_model_catalog_provider_config("openai", &models_path)
+            .expect("resolve OpenAI route")
+            .expect("built-in OpenAI route");
+        let mut provider = fetched_provider_json("openai", &route, &["gpt-5.6", "gpt-4o"]);
+        provider["models"][0]["capabilities"] = serde_json::json!({"contextWindow": 4096});
+        provider["models"][1]["capabilities"] = serde_json::json!({"maxTokens": u32::MAX});
+        std::fs::write(
+            fetched_models_path(&models_path),
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA, "providers": {"openai": provider}
+            })
+            .to_string(),
+        )
+        .expect("write partial limits");
+
+        let registry = ModelRegistry::load(&auth, Some(models_path));
+        assert_eq!(registry.error(), None);
+        let narrowed = registry.find("openai", "gpt-5.6").expect("narrowed model");
+        assert_eq!(narrowed.model.context_window, 4096);
+        assert_eq!(narrowed.model.max_tokens, 4096);
+        let output_only = registry.find("openai", "gpt-4o").expect("output-only model");
+        let existing = baseline.find("openai", "gpt-4o").expect("baseline model");
+        assert_eq!(
+            output_only.model.context_window,
+            existing.model.context_window
+        );
+        assert_eq!(output_only.model.max_tokens, existing.model.context_window);
+        assert_eq!(output_only.model.input, existing.model.input);
+    }
+
+    #[test]
+    fn manual_overrides_remain_authoritative_over_fetched_capabilities() {
+        let (dir, auth) = test_auth_storage();
+        let models_path = dir.path().join("models.json");
+        let manual = serde_json::json!({"providers": {"morse": {
+            "compat": {"supportsTools": false},
+            "modelOverrides": {"manual-model": {
+                "input": ["text"], "contextWindow": 64000, "maxTokens": 32768,
+                "compat": {"supportsTools": true}
+            }}
+        }}})
+        .to_string();
+        std::fs::write(&models_path, &manual).expect("write manual overrides");
+        let route = resolve_model_catalog_provider_config("morse", &models_path)
+            .expect("resolve Morse route")
+            .expect("built-in Morse route");
+        let mut provider = fetched_provider_json(
+            "morse",
+            &route,
+            &["manual-model", "provider-override-model"],
+        );
+        for row in provider["models"].as_array_mut().expect("model rows") {
+            row["capabilities"] = serde_json::json!({
+                "input": ["text", "image"], "contextWindow": 262144,
+                "maxTokens": 32768, "supportsTools": true
+            });
+        }
+        std::fs::write(
+            fetched_models_path(&models_path),
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA, "providers": {"morse": provider}
+            })
+            .to_string(),
+        )
+        .expect("write advertised capabilities");
+
+        let registry = ModelRegistry::load(&auth, Some(models_path.clone()));
+        assert_eq!(registry.error(), None);
+        let model = registry.find("morse", "manual-model").expect("model override");
+        assert_eq!(model.model.input, vec![InputType::Text]);
+        assert_eq!(model.model.context_window, 64000);
+        assert_eq!(model.model.max_tokens, 32768);
+        assert_eq!(
+            model.compat.and_then(|compat| compat.supports_tools),
+            Some(true)
+        );
+        let provider = registry
+            .find("morse", "provider-override-model")
+            .expect("provider override");
+        assert_eq!(provider.model.input, vec![InputType::Text, InputType::Image]);
+        assert_eq!(provider.model.context_window, 262144);
+        assert_eq!(
+            provider.model.max_tokens, 16384,
+            "discovery must not increase Morse's default output credit hold"
+        );
+        assert_eq!(
+            provider.compat.and_then(|compat| compat.supports_tools),
+            Some(false)
+        );
+        assert_eq!(
+            std::fs::read_to_string(models_path).expect("manual file"),
+            manual
         );
     }
 

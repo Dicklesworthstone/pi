@@ -103,6 +103,261 @@ fn shared_dispatch_native_factory_enforces_capability_and_enabled_tool_policy() 
     });
 }
 
+fn native_read_hostcall(name: &str, builtin: bool, cwd: &Path, input: Value) -> HostCallPayload {
+    let kind = if builtin {
+        crate::extensions_js::HostcallKind::BuiltinTool {
+            name: name.to_string(),
+        }
+    } else {
+        crate::extensions_js::HostcallKind::Tool {
+            name: name.to_string(),
+        }
+    };
+    let payload = if builtin {
+        json!({ "cwd": cwd, "options": {}, "stream": false, "input": input })
+    } else {
+        input
+    };
+    hostcall_request_to_payload(&crate::extensions_js::HostcallRequest {
+        call_id: format!("native-{name}-{builtin}"),
+        kind,
+        payload,
+        trace_id: 0,
+        extension_id: Some("ext.test".to_string()),
+    })
+}
+
+#[test]
+fn shared_dispatch_native_read_workers_require_extension_exec_permission() {
+    let dir = tempdir().expect("tempdir");
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).expect("nested directory");
+    std::fs::write(nested.join("data.json"), "[1,2,3]").expect("JSON source");
+    std::fs::write(nested.join("clip.mp4"), "video source").expect("video source");
+    // The same basename in the configured cwd is ordinary text. A factory
+    // must classify its rebased source, including extensionless SQLite magic.
+    std::fs::write(dir.path().join("database.data"), "plain text").expect("plain source");
+    std::fs::write(nested.join("database.data"), b"SQLite format 3\0").expect("SQLite header");
+    let tools = ToolRegistry::new(&["read", "grep"], dir.path(), None);
+    let http = HttpConnector::with_defaults();
+    let mut policy = permissive_policy();
+    policy.per_extension.insert(
+        "ext.test".to_string(),
+        ExtensionOverride {
+            deny: vec!["exec".to_string()],
+            ..Default::default()
+        },
+    );
+    let ctx = test_host_call_context(&tools, &http, &policy);
+
+    run_async(async {
+        for builtin in [false, true] {
+            for source in ["data.json?q=.", "clip.mp4", "database.data"] {
+                let path = if builtin {
+                    source.to_string()
+                } else {
+                    format!("nested/{source}")
+                };
+                let call = native_read_hostcall("read", builtin, &nested, json!({ "path": path }));
+                let result = dispatch_host_call_shared(&ctx, call).await;
+                assert!(result.is_error, "worker route was admitted: {source}");
+                let error = result.error.expect("capability denial");
+                assert_eq!(error.code, HostCallErrorCode::Denied);
+                assert!(error.message.contains("'exec'"), "{error:?}");
+            }
+            for name in ["read", "grep"] {
+                let call = native_read_hostcall(
+                    name,
+                    builtin,
+                    &nested,
+                    json!({ "path": "ssh://example.invalid/file.txt", "pattern": "needle" }),
+                );
+                let result = dispatch_host_call_shared(&ctx, call).await;
+                let error = result.error.expect("SSH process capability denial");
+                assert_eq!(error.code, HostCallErrorCode::Denied);
+                assert!(error.message.contains("'exec'"), "{error:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn shared_dispatch_native_read_transports_require_extension_http_permission() {
+    let dir = tempdir().expect("tempdir");
+    let tools = ToolRegistry::new(&["read", "grep"], dir.path(), None);
+    let http = HttpConnector::with_defaults();
+    let policy = ExtensionPolicy {
+        deny_caps: vec!["http".to_string()],
+        ..permissive_policy()
+    };
+    let ctx = test_host_call_context(&tools, &http, &policy);
+
+    run_async(async {
+        for builtin in [false, true] {
+            for name in ["read", "grep"] {
+                for path in [
+                    "http://127.0.0.1:9/file.txt",
+                    "ssh://example.invalid/file.txt",
+                    "pr://owner/repository/1",
+                    "http://127.0.0.1:9/data.json?q=.",
+                ] {
+                    let call = native_read_hostcall(
+                        name,
+                        builtin,
+                        dir.path(),
+                        json!({ "path": path, "pattern": "needle" }),
+                    );
+                    let result = dispatch_host_call_shared(&ctx, call).await;
+                    let error = result.error.expect("transport capability denial");
+                    assert_eq!(error.code, HostCallErrorCode::Denied, "{name}: {path}");
+                    assert!(error.message.contains("'http'"), "{error:?}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn shared_dispatch_native_read_keeps_plain_and_raw_files_available() {
+    let dir = tempdir().expect("tempdir");
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).expect("nested directory");
+    for path in ["notes.txt", "notes.db", "clip.mp4"] {
+        std::fs::write(nested.join(path), "scoped ordinary text\n").expect("text source");
+    }
+    let tools = ToolRegistry::new(&["read", "grep"], dir.path(), None);
+    let http = HttpConnector::with_defaults();
+    let policy = ExtensionPolicy {
+        deny_caps: vec!["exec".to_string(), "http".to_string()],
+        ..permissive_policy()
+    };
+    let ctx = test_host_call_context(&tools, &http, &policy);
+
+    run_async(async {
+        for builtin in [false, true] {
+            for source in ["notes.txt", "notes.db", "clip.mp4"] {
+                let path = if builtin {
+                    source.to_string()
+                } else {
+                    format!("nested/{source}")
+                };
+                let call = native_read_hostcall(
+                    "read",
+                    builtin,
+                    &nested,
+                    json!({ "path": path, "raw": source == "clip.mp4" }),
+                );
+                let result = dispatch_host_call_shared(&ctx, call).await;
+                assert!(!result.is_error, "{source}: {result:?}");
+                assert_ne!(
+                    result.output.get("isError").and_then(Value::as_bool),
+                    Some(true)
+                );
+                assert!(result.output.to_string().contains("scoped ordinary text"));
+            }
+            let path = if builtin {
+                "notes.txt"
+            } else {
+                "nested/notes.txt"
+            };
+            let call = native_read_hostcall(
+                "grep",
+                builtin,
+                &nested,
+                json!({ "path": path, "pattern": "ordinary" }),
+            );
+            let result = dispatch_host_call_shared(&ctx, call).await;
+            assert!(!result.is_error, "{result:?}");
+            assert_ne!(
+                result.output.get("isError").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert!(result.output.to_string().contains("scoped ordinary text"));
+        }
+    });
+}
+
+#[test]
+fn shared_dispatch_native_read_preserves_prompt_and_allowed_worker_routes() {
+    let dir = tempdir().expect("tempdir");
+    let tools = ToolRegistry::new(&["read"], dir.path(), None);
+    let http = HttpConnector::with_defaults();
+    let prompt = ExtensionPolicy {
+        mode: ExtensionPolicyMode::Prompt,
+        default_caps: vec!["read".to_string()],
+        deny_caps: Vec::new(),
+        ..Default::default()
+    };
+    let allowed = permissive_policy();
+
+    run_async(async {
+        for builtin in [false, true] {
+            let call = native_read_hostcall(
+                "read",
+                builtin,
+                dir.path(),
+                json!({ "path": "data.json?q=.", "hashline": true }),
+            );
+            let prompt_ctx = test_host_call_context(&tools, &http, &prompt);
+            let result = dispatch_host_call_shared(&prompt_ctx, call.clone()).await;
+            let error = result.error.expect("missing prompt host must deny exec");
+            assert_eq!(error.code, HostCallErrorCode::Denied);
+            assert!(error.message.contains("'exec'"), "{error:?}");
+
+            // Once exec is allowed, the same request reaches Read's own
+            // validation. No query subprocess is needed for this control.
+            let allowed_ctx = test_host_call_context(&tools, &http, &allowed);
+            let result = dispatch_host_call_shared(&allowed_ctx, call).await;
+            let error = result.error.expect("native hashline validation");
+            assert!(error.message.contains("JSON_QUERY_HASHLINE"), "{error:?}");
+        }
+    });
+}
+
+#[test]
+fn shared_dispatch_external_find_requires_exec_but_inproc_find_remains_available() {
+    let dir = tempdir().expect("tempdir");
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).expect("nested directory");
+    std::fs::write(nested.join("needle.txt"), "content").expect("search fixture");
+    let config = Config {
+        search_backend: Some("external".to_string()),
+        ..Default::default()
+    };
+    let external = ToolRegistry::new(&["find"], dir.path(), Some(&config));
+    let inproc = ToolRegistry::new(&["find"], dir.path(), None);
+    let http = HttpConnector::with_defaults();
+    let policy = ExtensionPolicy {
+        deny_caps: vec!["exec".to_string()],
+        ..permissive_policy()
+    };
+
+    run_async(async {
+        for builtin in [false, true] {
+            let call = native_read_hostcall(
+                "find",
+                builtin,
+                &nested,
+                json!({ "path": if builtin { "." } else { "nested" }, "pattern": "*.txt" }),
+            );
+            let external_ctx = test_host_call_context(&external, &http, &policy);
+            let result = dispatch_host_call_shared(&external_ctx, call.clone()).await;
+            let error = result.error.expect("external find process capability denial");
+            assert_eq!(error.code, HostCallErrorCode::Denied);
+            assert!(error.message.contains("'exec'"), "{error:?}");
+
+            let inproc_ctx = test_host_call_context(&inproc, &http, &policy);
+            let result = dispatch_host_call_shared(&inproc_ctx, call).await;
+            assert!(!result.is_error, "{result:?}");
+            assert_ne!(
+                result.output.get("isError").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert!(result.output.to_string().contains("needle.txt"));
+        }
+    });
+}
+
 #[test]
 fn shared_dispatch_unknown_tool_returns_invalid_request() {
     let dir = tempdir().expect("tempdir");

@@ -2610,12 +2610,22 @@ impl<C: SchedulerClock + 'static> ExtensionDispatcher<C> {
                     &request.call_id,
                     name,
                     &request.params_for_hash(),
+                    crate::extensions::NativeToolPolicy {
+                        policy: &self.policy,
+                        extension_id: request.extension_id.as_deref(),
+                        manager: None,
+                    },
                 )
                 .await
             }
             HostcallKind::Tool { name } => {
-                self.dispatch_tool(&request.call_id, name, request.payload.clone())
-                    .await
+                self.dispatch_tool(
+                    &request.call_id,
+                    name,
+                    request.payload.clone(),
+                    request.extension_id.as_deref(),
+                )
+                .await
             }
             HostcallKind::Exec { cmd } => {
                 self.dispatch_exec_ref(&request.call_id, cmd, &request.payload)
@@ -3060,6 +3070,11 @@ impl<C: SchedulerClock + 'static> ExtensionDispatcher<C> {
                         &payload.call_id,
                         name,
                         &payload.params,
+                        crate::extensions::NativeToolPolicy {
+                            policy: &self.policy,
+                            extension_id: None,
+                            manager: None,
+                        },
                     )
                     .await;
                 }
@@ -3068,7 +3083,7 @@ impl<C: SchedulerClock + 'static> ExtensionDispatcher<C> {
                     .get("input")
                     .cloned()
                     .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-                self.dispatch_tool(&payload.call_id, name, input).await
+                self.dispatch_tool(&payload.call_id, name, input, None).await
             }
             Some(ProtocolHostcallMethod::Exec) => {
                 let Some(cmd) = payload
@@ -3179,28 +3194,22 @@ impl<C: SchedulerClock + 'static> ExtensionDispatcher<C> {
         call_id: &str,
         name: &str,
         payload: serde_json::Value,
+        extension_id: Option<&str>,
     ) -> HostcallOutcome {
         let registry = self.tool_registry.snapshot();
-        let Some(tool) = registry.get(name) else {
-            return HostcallOutcome::Error {
-                code: "invalid_request".to_string(),
-                message: format!("Unknown tool: {name}"),
-            };
-        };
-
-        match tool.execute(call_id, payload, None).await {
-            Ok(output) => match serde_json::to_value(output) {
-                Ok(value) => HostcallOutcome::Success(value),
-                Err(err) => HostcallOutcome::Error {
-                    code: "internal".to_string(),
-                    message: format!("Serialize tool output: {err}"),
-                },
+        crate::extensions::dispatch_hostcall_tool(
+            &registry,
+            Some(self.js_runtime()),
+            call_id,
+            name,
+            &serde_json::json!({ "input": payload }),
+            crate::extensions::NativeToolPolicy {
+                policy: &self.policy,
+                extension_id,
+                manager: None,
             },
-            Err(err) => HostcallOutcome::Error {
-                code: "io".to_string(),
-                message: err.to_string(),
-            },
-        }
+        )
+        .await
     }
 
     #[allow(clippy::future_not_send)]
@@ -12735,6 +12744,84 @@ mod tests {
     // -----------------------------------------------------------------------
     // Protocol dispatch for all method types
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn native_read_effects_are_checked_in_fast_and_protocol_dispatch() {
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime = Rc::new(
+                PiJsRuntime::with_clock(DeterministicClock::new(0))
+                    .await
+                    .expect("runtime"),
+            );
+            let policy = ExtensionPolicy {
+                deny_caps: vec!["exec".to_string(), "http".to_string()],
+                ..ExtensionPolicy::from_profile(PolicyProfile::Permissive)
+            };
+            let config = crate::config::Config {
+                search_backend: Some("external".to_string()),
+                ..Default::default()
+            };
+            let dispatcher = ExtensionDispatcher::new_with_policy(
+                Rc::clone(&runtime),
+                Arc::new(ToolRegistry::new(
+                    &["read", "grep", "find"],
+                    dir.path(),
+                    Some(&config),
+                )),
+                Arc::new(HttpConnector::with_defaults()),
+                Arc::new(NullSession),
+                Arc::new(NullUiHandler),
+                dir.path().to_path_buf(),
+                policy,
+            );
+
+            for builtin in [false, true] {
+                for (name, path, capability) in [
+                    ("read", "data.json?q=.", "exec"),
+                    ("read", "http://127.0.0.1:9/file.txt", "http"),
+                    ("grep", "ssh://example.invalid/file.txt", "exec"),
+                    ("grep", "http://127.0.0.1:9/file.txt", "http"),
+                    ("find", ".", "exec"),
+                ] {
+                    let input = serde_json::json!({ "path": path, "pattern": "needle" });
+                    let kind = if builtin {
+                        HostcallKind::BuiltinTool {
+                            name: name.to_string(),
+                        }
+                    } else {
+                        HostcallKind::Tool {
+                            name: name.to_string(),
+                        }
+                    };
+                    let payload = if builtin {
+                        serde_json::json!({
+                            "cwd": dir.path(), "options": {}, "stream": false, "input": input
+                        })
+                    } else {
+                        input
+                    };
+                    let request = HostcallRequest {
+                        call_id: "read-policy-paths".to_string(),
+                        kind,
+                        payload,
+                        trace_id: 0,
+                        extension_id: Some("ext.test".to_string()),
+                    };
+                    let canonical = crate::extensions::hostcall_request_to_payload(&request);
+                    let fast = dispatcher.dispatch_hostcall_fast(&request).await;
+                    let protocol = dispatcher.dispatch_protocol_host_call(&canonical).await;
+                    for outcome in [fast, protocol] {
+                        let HostcallOutcome::Error { code, message } = outcome else {
+                            panic!("native {name} bypassed {capability} policy: {outcome:?}");
+                        };
+                        assert_eq!(code, "denied");
+                        assert!(message.contains(capability), "{message}");
+                    }
+                }
+            }
+        });
+    }
 
     #[test]
     fn protocol_dispatch_tool_success() {

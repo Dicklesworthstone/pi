@@ -16911,6 +16911,25 @@ impl FindTool {
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for FindTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("find", options, &[])?;
+            let input = rebase_builtin_factory_input(
+                "find",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
     fn builtin_factory_context(&self) -> Option<(&Path, &WorkspaceHandle)> {
         Some((&self.cwd, &self.workspace))
     }
@@ -16947,7 +16966,11 @@ impl Tool for FindTool {
     }
 
     fn effects(&self) -> ToolEffects {
-        ToolEffects::read()
+        if self.backend == SearchBackend::External {
+            ToolEffects::read().union(ToolEffects::process())
+        } else {
+            ToolEffects::read()
+        }
     }
 
     #[allow(clippy::too_many_lines)]

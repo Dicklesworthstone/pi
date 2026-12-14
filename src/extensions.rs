@@ -20592,7 +20592,7 @@ async fn prompt_capability_once(
     }
 }
 
-// NOTE: Superseded by resolve_shared_policy_prompt in dispatch_host_call_shared (bd-1uy.1.3).
+// NOTE: Superseded by resolve_extension_policy_prompt in dispatch_host_call_shared (bd-1uy.1.3).
 #[allow(dead_code, clippy::future_not_send)]
 async fn resolve_js_hostcall_policy_decision(
     host: &JsRuntimeHost,
@@ -20928,7 +20928,7 @@ pub async fn dispatch_host_call_shared(
         PolicyDecision::Deny => (PolicyDecision::Deny, policy_check.reason),
         PolicyDecision::Prompt => {
             // Check prompt cache, then prompt the user.
-            resolve_shared_policy_prompt(ctx, capability).await
+            resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, capability).await
         }
     };
 
@@ -21722,16 +21722,15 @@ const fn extension_body_type_name(body: &ExtensionBody) -> &'static str {
 
 /// Resolve a policy `Prompt` decision using the extension manager cache + UI.
 #[allow(clippy::future_not_send)]
-async fn resolve_shared_policy_prompt(
-    ctx: &HostCallContext<'_>,
+async fn resolve_extension_policy_prompt(
+    manager: Option<&ExtensionManager>,
+    extension_id: Option<&str>,
     capability: &str,
 ) -> (PolicyDecision, String) {
     // Check prompt cache.
-    if let Some(ext_id) = ctx.extension_id
-        && let Some(allow) = ctx
-            .manager
-            .as_ref()
-            .and_then(|m| m.cached_policy_prompt_decision(ext_id, capability))
+    if let Some(ext_id) = extension_id
+        && let Some(allow) =
+            manager.and_then(|manager| manager.cached_policy_prompt_decision(ext_id, capability))
     {
         let decision = if allow {
             PolicyDecision::Allow
@@ -21747,11 +21746,11 @@ async fn resolve_shared_policy_prompt(
     }
 
     // Prompt the user via UI.
-    let Some(ref manager) = ctx.manager else {
+    let Some(manager) = manager else {
         return (PolicyDecision::Deny, "shutdown".to_string());
     };
 
-    let prompt_ext_id = ctx.extension_id.unwrap_or("<unknown>");
+    let prompt_ext_id = extension_id.unwrap_or("<unknown>");
     let outcome = prompt_capability_once(manager, prompt_ext_id, capability).await;
     let (decision, reason) = match outcome {
         CapabilityPromptOutcome::UserDecision {
@@ -21761,7 +21760,7 @@ async fn resolve_shared_policy_prompt(
         } => {
             let persistence_failed = remember_capability_prompt_decision(
                 manager,
-                ctx.extension_id,
+                extension_id,
                 capability,
                 allow,
                 persist,
@@ -22136,6 +22135,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "read",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22146,6 +22146,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "write",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22156,6 +22157,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "edit",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22166,6 +22168,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "bash",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22600,8 +22603,15 @@ async fn dispatch_shared_allowed_legacy(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            dispatch_hostcall_tool(ctx.tools, ctx.js_runtime, &call.call_id, name, &call.params)
-                .await
+            dispatch_hostcall_tool(
+                ctx.tools,
+                ctx.js_runtime,
+                &call.call_id,
+                name,
+                &call.params,
+                NativeToolPolicy::from_context(ctx),
+            )
+            .await
         }
         "exec" => {
             let cmd = call
@@ -22995,6 +23005,56 @@ async fn dispatch_hostcall_with_runtime(
     host_result_to_outcome(result)
 }
 
+/// Extension capability authority for a native tool hostcall. Tool dispatch
+/// retains the caller's ordinary capability gate and checks stronger effects
+/// against this same extension identity before starting a backend.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeToolPolicy<'a> {
+    pub policy: &'a ExtensionPolicy,
+    pub extension_id: Option<&'a str>,
+    pub manager: Option<&'a ExtensionManager>,
+}
+
+impl<'a> NativeToolPolicy<'a> {
+    fn from_context(ctx: &'a HostCallContext<'_>) -> Self {
+        Self {
+            policy: ctx.policy,
+            extension_id: ctx.extension_id,
+            manager: ctx.manager.as_ref(),
+        }
+    }
+}
+
+#[allow(clippy::future_not_send)]
+async fn native_read_capability_denial(
+    policy: NativeToolPolicy<'_>,
+    name: &str,
+    effects: crate::tools::ToolEffects,
+) -> Option<HostcallOutcome> {
+    for (required, capability) in [(effects.processes(), "exec"), (effects.networks(), "http")] {
+        if !required {
+            continue;
+        }
+        let check = policy.policy.evaluate_for(capability, policy.extension_id);
+        let (decision, reason) = match check.decision {
+            PolicyDecision::Prompt => {
+                resolve_extension_policy_prompt(policy.manager, policy.extension_id, capability)
+                    .await
+            }
+            decision => (decision, check.reason),
+        };
+        if decision != PolicyDecision::Allow {
+            return Some(HostcallOutcome::Error {
+                code: "denied".to_string(),
+                message: format!(
+                    "Native tool '{name}' requires capability '{capability}', denied by policy ({reason})"
+                ),
+            });
+        }
+    }
+    None
+}
+
 /// One replaceable progress snapshot bounds memory while JavaScript is busy.
 #[derive(Default)]
 struct NativeFactoryProgress {
@@ -23009,6 +23069,7 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
     call_id: &str,
     name: &str,
     params: &Value,
+    policy: NativeToolPolicy<'_>,
 ) -> HostcallOutcome {
     let builtin = params.get("builtin") == Some(&Value::Bool(true));
     if params
@@ -23065,6 +23126,50 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
             message: "Tool factory progress requires a JavaScript runtime".to_string(),
         };
     }
+    let input = params.get("input").cloned().unwrap_or(Value::Null);
+    let admission_cwd = if builtin { cwd } else { None };
+    let admission_options = if builtin { options } else { &empty_options };
+    // The native tool owns rebasing and option validation. Capture effects
+    // only after those transformations, then retain this exact handle and
+    // ceiling across capability prompts. Custom tools keep their own contract.
+    let admitted_effects = match tool.native_read_admission(&input, admission_cwd, admission_options) {
+        Some(Ok(effects)) => {
+            if let Some(denied) = native_read_capability_denial(policy, name, effects).await {
+                return denied;
+            }
+            let current = match tool.native_read_admission(&input, admission_cwd, admission_options) {
+                Some(Ok(current)) => current,
+                Some(Err(error)) => {
+                    return HostcallOutcome::Error {
+                        code: "io".to_string(),
+                        message: error.to_string(),
+                    };
+                }
+                None => {
+                    return HostcallOutcome::Error {
+                        code: "denied".to_string(),
+                        message: "READ_EFFECTS_CHANGED: native read admission changed during approval"
+                            .to_string(),
+                    };
+                }
+            };
+            if current.union(effects) != effects {
+                return HostcallOutcome::Error {
+                    code: "denied".to_string(),
+                    message: "READ_EFFECTS_CHANGED: native read requires effects that were not approved; retry the call"
+                        .to_string(),
+                };
+            }
+            Some(effects)
+        }
+        Some(Err(error)) => {
+            return HostcallOutcome::Error {
+                code: "io".to_string(),
+                message: error.to_string(),
+            };
+        }
+        None => None,
+    };
     let progress = stream.then(|| Arc::new(NativeFactoryProgress::default()));
     let on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>> =
         progress.as_ref().map(|progress| {
@@ -23077,11 +23182,15 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
                 progress.waker.wake();
             }) as Box<dyn Fn(ToolUpdate) + Send + Sync>
         });
-    let input = params.get("input").cloned().unwrap_or(Value::Null);
-    let mut execution = if builtin {
-        tool.execute_from_factory(call_id, input, cwd, options, on_update)
-    } else {
-        tool.execute(call_id, input, on_update)
+    let mut execution = match (builtin, admitted_effects) {
+        (true, Some(effects)) => tool.execute_from_factory_with_admitted_effects(
+            call_id, input, cwd, options, on_update, effects,
+        ),
+        (false, Some(effects)) => {
+            tool.execute_with_admitted_effects(call_id, input, on_update, None, effects)
+        }
+        (true, None) => tool.execute_from_factory(call_id, input, cwd, options, on_update),
+        (false, None) => tool.execute(call_id, input, on_update),
     };
     let mut sequence = 0_u64;
     let output = if let Some(progress) = progress {

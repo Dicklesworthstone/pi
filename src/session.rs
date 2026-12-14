@@ -2859,6 +2859,26 @@ fn current_path_thinking_level(session: &Session) -> Option<String> {
     session.effective_thinking_level_for_current_path()
 }
 
+/// Give extension readers the same stable timestamp that native path replay
+/// assigns to legacy message rows. Paging matches messages by role, timestamp
+/// and content; omitting this fallback makes saved requests look transient.
+/// Only the serialized view changes. Invalid entry dates stay unresolved,
+/// rather than inventing a different timestamp on each history read.
+fn extension_session_entry(entry: &SessionEntry) -> Value {
+    let mut value = serde_json::to_value(entry).unwrap_or(Value::Null);
+    if let SessionEntry::Message(message_entry) = entry
+        && session_message_has_synthetic_timestamp(&message_entry.message)
+        && let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(&message_entry.base.timestamp)
+        && let Some(message) = value.get_mut("message").and_then(Value::as_object_mut)
+    {
+        message.insert(
+            "timestamp".to_string(),
+            Value::from(timestamp.timestamp_millis()),
+        );
+    }
+    value
+}
+
 #[async_trait]
 impl ExtensionSession for SessionHandle {
     async fn prepare_history(&self) -> Result<()> {
@@ -2962,7 +2982,7 @@ impl ExtensionSession for SessionHandle {
         session
             .entries
             .iter()
-            .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+            .map(extension_session_entry)
             .collect()
     }
 
@@ -2973,8 +2993,8 @@ impl ExtensionSession for SessionHandle {
         };
         session
             .entries_for_current_path()
-            .iter()
-            .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+            .into_iter()
+            .map(extension_session_entry)
             .collect()
     }
 
@@ -12073,6 +12093,101 @@ mod tests {
         assert!(verification.entry_count_match);
         assert!(verification.hash_chain_match);
         assert!(verification.index_consistent);
+    }
+
+    #[test]
+    fn extension_history_matches_native_legacy_timestamps_without_mutating_rows() {
+        run_async(async {
+            let mut session = Session::in_memory();
+            for message in [
+                SessionMessage::User {
+                    content: UserContent::Text("recover this older request".to_string()),
+                    timestamp: None,
+                },
+                SessionMessage::Assistant {
+                    message: AssistantMessage {
+                        content: vec![ContentBlock::ToolCall(crate::model::ToolCall {
+                            id: "legacy-call".to_string(),
+                            name: "read".to_string(),
+                            arguments: serde_json::json!({ "path": "saved.txt" }),
+                            thought_signature: None,
+                        })],
+                        stop_reason: StopReason::ToolUse,
+                        timestamp: 7,
+                        ..AssistantMessage::default()
+                    },
+                },
+                SessionMessage::ToolResult {
+                    tool_call_id: "legacy-call".to_string(),
+                    tool_name: "read".to_string(),
+                    content: vec![ContentBlock::Text(TextContent::new("saved tool output"))],
+                    details: None,
+                    is_error: false,
+                    timestamp: None,
+                },
+                SessionMessage::User {
+                    content: UserContent::Text("explicit epoch".to_string()),
+                    timestamp: Some(0),
+                },
+                SessionMessage::User {
+                    content: UserContent::Text("explicit pre-epoch".to_string()),
+                    timestamp: Some(-12),
+                },
+            ] {
+                session.append_message(message);
+                let entry = session.entries.last_mut().expect("appended row");
+                entry.base_mut().timestamp =
+                    "1970-01-01T01:00:02.000+01:00".to_string();
+            }
+            let raw_before = serde_json::to_value(&session.entries).expect("raw rows");
+            let replayed = serde_json::to_value(session.to_messages_for_current_path())
+                .expect("native replay");
+            let pending_before = session.autosave_metrics().pending_mutations;
+            assert!(raw_before[0]["message"].get("timestamp").is_none());
+            assert!(raw_before[2]["message"].get("timestamp").is_none());
+            let handle = SessionHandle(Arc::new(AsyncMutex::new(session)));
+
+            let entries = handle.get_entries().await;
+            let branch = handle.get_branch().await;
+            assert_eq!(entries, branch);
+            let exposed =
+                Value::Array(branch.iter().map(|entry| entry["message"].clone()).collect());
+            assert_eq!(
+                exposed, replayed,
+                "paging must recognize the native request messages"
+            );
+            assert_eq!(exposed[0]["timestamp"], 2_000);
+            assert_eq!(exposed[1]["timestamp"], 7);
+            assert_eq!(exposed[2]["timestamp"], 2_000);
+            assert_eq!(exposed[3]["timestamp"], 0);
+            assert_eq!(exposed[4]["timestamp"], -12);
+            assert_eq!(handle.get_branch().await, branch, "reads must remain stable");
+
+            let cx = AgentCx::for_request();
+            let stored = handle.0.lock(cx.cx()).await.expect("stored history");
+            assert_eq!(serde_json::to_value(&stored.entries).unwrap(), raw_before);
+            assert_eq!(stored.autosave_metrics().pending_mutations, pending_before);
+        });
+    }
+
+    #[test]
+    fn extension_history_does_not_invent_timestamps_for_invalid_entry_dates() {
+        for timestamp in ["", "not-a-date", "2026-99-99T00:00:00Z"] {
+            let entry = SessionEntry::Message(MessageEntry {
+                base: EntryBase {
+                    id: Some("invalid-date".to_string()),
+                    parent_id: None,
+                    timestamp: timestamp.to_string(),
+                },
+                message: SessionMessage::User {
+                    content: UserContent::Text("unresolved provenance".to_string()),
+                    timestamp: None,
+                },
+            });
+            let raw = serde_json::to_value(&entry).expect("raw row");
+            assert_eq!(extension_session_entry(&entry), raw);
+            assert!(raw["message"].get("timestamp").is_none());
+        }
     }
 
     #[test]

@@ -10,6 +10,6 @@
     "check": "node gen-model-catalog.mjs --check ../legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.8.0"
+    "@earendil-works/pi-ai": "1.9.1"
   }
 }

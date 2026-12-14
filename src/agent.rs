@@ -5291,8 +5291,10 @@ impl Agent {
     async fn dispatch_context_event(
         &self,
         messages: &[Message],
+        tools: &[ToolDef],
+        system_prompt: Option<&str>,
         abort: Option<&AbortSignal>,
-    ) -> Option<Vec<Message>> {
+    ) -> Option<std::ops::ControlFlow<(), Vec<Message>>> {
         if abort.is_some_and(AbortSignal::is_aborted) {
             return None;
         }
@@ -5312,8 +5314,25 @@ impl Agent {
                 window,
             )
         });
-        let response =
-            extensions.dispatch_context_with_usage(payload, usage, EXTENSION_EVENT_TIMEOUT_MS);
+        // Use precisely the schemas admitted for this request, including
+        // promoted and MCP tools. Paging budgets these alongside the prompt.
+        let request_tools = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect();
+        let response = extensions.dispatch_context_with_usage(
+            payload,
+            usage,
+            request_tools,
+            system_prompt.unwrap_or_default().to_owned(),
+            EXTENSION_EVENT_TIMEOUT_MS,
+        );
         // Context hooks run before provider admission, but can own pending
         // hostcalls just like input and readiness hooks. Dropping the dispatch
         // cancels that actor work; the caller then finalizes the aborted turn.
@@ -5335,6 +5354,9 @@ impl Agent {
         .ok()?;
 
         let value = response?;
+        if value.get("__pi_context_aborted") == Some(&Value::Bool(true)) {
+            return Some(std::ops::ControlFlow::Break(()));
+        }
 
         if value.is_null() {
             return None;
@@ -5349,11 +5371,11 @@ impl Agent {
         };
 
         if messages_value.is_null() {
-            return Some(Vec::new());
+            return Some(std::ops::ControlFlow::Continue(Vec::new()));
         }
 
         match deserialize_context_hook_messages(messages_value, messages) {
-            Ok(messages) => Some(messages),
+            Ok(messages) => Some(std::ops::ControlFlow::Continue(messages)),
             Err(err) => {
                 tracing::warn!("context extension hook returned invalid messages: {err}");
                 None
@@ -5752,6 +5774,26 @@ impl Agent {
         Arc::unwrap_or_clone(shared)
     }
 
+    fn abort_before_provider(&mut self, on_event: &AgentEventHandler) -> AssistantStreamAttempt {
+        let abort_arc = Arc::new(self.build_abort_message(None));
+        on_event(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&abort_arc)),
+        });
+        self.messages.push(Message::Assistant(Arc::clone(&abort_arc)));
+        on_event(AgentEvent::MessageUpdate {
+            message: Message::Assistant(Arc::clone(&abort_arc)),
+            assistant_message_event: AssistantMessageEvent::Error {
+                reason: StopReason::Aborted,
+                error: Arc::clone(&abort_arc),
+            },
+        });
+        self.finalize_assistant_message(
+            Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
+            on_event,
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_lines)] // one provider stream attempt, consumed event by event
     async fn stream_assistant_attempt(
         &mut self,
@@ -5787,10 +5829,21 @@ impl Agent {
                 context.messages.to_vec(),
             )
         };
-        let mut messages = self
-            .dispatch_context_event(&base_messages, abort.as_ref())
+        let mut messages = match self
+            .dispatch_context_event(
+                &base_messages,
+                &tools,
+                system_prompt.as_deref(),
+                abort.as_ref(),
+            )
             .await
-            .unwrap_or(base_messages);
+        {
+            Some(std::ops::ControlFlow::Break(())) => {
+                return Ok(self.abort_before_provider(&on_event));
+            }
+            Some(std::ops::ControlFlow::Continue(messages)) => messages,
+            None => base_messages,
+        };
         // Context hooks can return new native image blocks. Enforce the active
         // model's policy on the final request as well as the history projection;
         // the durable messages keep their bytes for later vision-model turns.
@@ -5819,24 +5872,7 @@ impl Agent {
         if checkpoint_cx.checkpoint().is_err()
             || abort.as_ref().is_some_and(AbortSignal::is_aborted)
         {
-            let abort_arc = Arc::new(self.build_abort_message(None));
-            on_event(AgentEvent::MessageStart {
-                message: Message::Assistant(Arc::clone(&abort_arc)),
-            });
-            self.messages
-                .push(Message::Assistant(Arc::clone(&abort_arc)));
-            on_event(AgentEvent::MessageUpdate {
-                message: Message::Assistant(Arc::clone(&abort_arc)),
-                assistant_message_event: AssistantMessageEvent::Error {
-                    reason: StopReason::Aborted,
-                    error: Arc::clone(&abort_arc),
-                },
-            });
-            return Ok(self.finalize_assistant_message(
-                Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
-                &on_event,
-                true,
-            ));
+            return Ok(self.abort_before_provider(&on_event));
         }
 
         let request_started_at = Instant::now();
@@ -21266,6 +21302,56 @@ mod abort_tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn paging_can_abort_before_provider_admission_using_the_live_tool_schema() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("extension directory");
+            let entry = directory.path().join("context-budget.mjs");
+            std::fs::write(
+                &entry,
+                r#"
+                export default function init(pi) {
+                    pi.on("context", async (_event, ctx) => {
+                        await Promise.resolve();
+                        const active = new Set(pi.getActiveTools());
+                        const read = pi.getAllTools().find(t => t.name === "read");
+                        if (active.has("read") && read?.parameters?.properties?.path &&
+                            typeof ctx.getSystemPrompt() === "string") {
+                            ctx.abort();
+                        }
+                    });
+                    pi.on("context", () => ({ messages: [] }));
+                }
+                "#,
+            )
+            .unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let agent = Agent::new(
+                Arc::new(CountingProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::new(&["read"], directory.path(), None),
+                AgentConfig::default(),
+            );
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            session
+                .enable_extensions(&["read"], directory.path(), None, &[entry])
+                .await
+                .expect("load budget hook");
+            let message = session.run_text("check budget".into(), |_| {}).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(message.stop_reason, StopReason::Aborted);
+            let manager = session.agent.extensions.as_ref().unwrap();
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub struct ExtensionToolWrapper {
     registration: Option<Arc<ExtensionToolRegistration>>,
     runtime: ExtensionRuntimeHandle,
     ctx_payload: Arc<Value>,
+    manager: crate::extensions::ExtensionManagerHandle,
     timeout_ms: u64,
 }
 
@@ -45,6 +46,7 @@ impl ExtensionToolWrapper {
         Self {
             def,
             registration: None,
+            manager: crate::extensions::ExtensionManagerHandle::default(),
             runtime: runtime.into(),
             ctx_payload: Arc::new(Value::Object(serde_json::Map::new())),
             timeout_ms: DEFAULT_EXTENSION_TOOL_TIMEOUT_MS,
@@ -228,8 +230,6 @@ fn wrap_extension_tool_registrations(
     ctx_payload: Value,
     mut registrations: Vec<ExtensionToolRegistration>,
 ) -> Vec<Box<dyn Tool>> {
-    #[cfg(not(feature = "wasm-host"))]
-    let _ = manager;
     let shared_ctx_payload = Arc::new(ctx_payload);
 
     let mut wrappers: Vec<Box<dyn Tool>> = Vec::new();
@@ -243,10 +243,12 @@ fn wrap_extension_tool_registrations(
                 continue;
             }
 
-            wrappers.push(Box::new(
+            let mut wrapper =
                 ExtensionToolWrapper::from_registration(registration, runtime.clone())
-                    .with_ctx_payload_shared(Arc::clone(&shared_ctx_payload)),
-            ));
+                    .with_ctx_payload_shared(Arc::clone(&shared_ctx_payload));
+            // The registry must not keep its owning manager/runtime alive.
+            wrapper.manager = manager.handle();
+            wrappers.push(Box::new(wrapper));
         }
     }
 
@@ -301,13 +303,17 @@ impl Tool for ExtensionToolWrapper {
         input: Value,
         on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
     ) -> Result<ToolOutput> {
+        let mut context = Arc::clone(&self.ctx_payload);
+        if let Some(manager) = self.manager.upgrade() {
+            context = manager.tool_context(context).await;
+        }
         let result = self
             .runtime
             .execute_tool_with_registration_ref(
                 &self.def.name,
                 tool_call_id,
                 input,
-                Arc::clone(&self.ctx_payload),
+                context,
                 self.timeout_ms,
                 on_update,
                 self.registration.clone(),

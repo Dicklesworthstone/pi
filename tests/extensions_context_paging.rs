@@ -54,8 +54,8 @@ fn context_paging_awaits_settings_before_later_hooks_and_commands() {
     });
     session.append_thinking_level_change("high".to_string());
     let manager = ExtensionManager::new();
-    let session = SessionHandle(Arc::new(asupersync::sync::Mutex::new(session)));
-    manager.set_session(Arc::new(session));
+    let store = Arc::new(asupersync::sync::Mutex::new(session));
+    manager.set_session(Arc::new(SessionHandle(Arc::clone(&store))));
     manager.set_cwd(cwd.display().to_string());
     let config = PiJsRuntimeConfig {
         cwd: cwd.display().to_string(),
@@ -111,6 +111,38 @@ fn context_paging_awaits_settings_before_later_hooks_and_commands() {
                 })
             );
         }
+
+        // A wrapper built before a new turn must recover the latest branch.
+        let wrappers =
+            pi::extension_tools::collect_extension_tool_wrappers(&manager, json!({"cwd": cwd}))
+                .await
+                .unwrap();
+        let search = wrappers
+            .iter()
+            .find(|t| t.name() == "history_search")
+            .unwrap();
+        store
+            .try_lock()
+            .unwrap()
+            .append_message(SessionMessage::User {
+                content: UserContent::Text("new turn".to_string()),
+                timestamp: Some(43),
+            });
+        let result = search
+            .execute("recover", json!({"query":"new"}), None)
+            .await
+            .unwrap();
+        assert_eq!(result.details, Some(json!(["remember this", "new turn"])));
+        let response = manager
+            .dispatch_event_with_response(
+                ExtensionEventName::Context,
+                Some(json!({"messages":[]})),
+                5000,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["messages"][1]["content"], "new turn");
 
         // Preserve fail-open diagnostics for genuine rejections after await.
         std::fs::write(settings, "{").unwrap();

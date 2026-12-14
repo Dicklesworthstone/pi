@@ -6,6 +6,13 @@
 // graph; narrower leaf modules use explicit imports instead.
 use super::*;
 
+/// Values that belong to one provider request, never to the registry cache.
+struct ContextRequest {
+    usage: Option<ExtensionContextUsage>,
+    tools: Vec<Value>,
+    system_prompt: String,
+}
+
 struct PendingExtensionUiLease {
     inner: Arc<Mutex<ExtensionManagerInner>>,
     id: String,
@@ -5401,7 +5408,10 @@ impl ExtensionManager {
         ctx.insert("hasUI".into(), Value::Bool(has_ui));
         ctx.insert("projectTrusted".into(), Value::Bool(snap.project_trusted));
         if !snap.all_tool_defs.is_empty() {
-            ctx.insert("extensionTools".into(), Value::Array(snap.all_tool_defs.clone()));
+            ctx.insert(
+                "extensionTools".into(),
+                Value::Array(snap.all_tool_defs.clone()),
+            );
         }
         if let Some(active) = &snap.active_tools {
             ctx.insert("activeTools".into(), json!(active));
@@ -5471,6 +5481,23 @@ impl ExtensionManager {
         Value::Object(ctx)
     }
 
+    /// Tool registrations live across many turns. Resolve the live branch
+    /// here, without retaining a session or cloning the whole session tree.
+    pub(crate) async fn tool_context(&self, mut payload: Arc<Value>) -> Arc<Value> {
+        let snapshot = self.read_snapshot();
+        if let Some(session) = &snapshot.session {
+            let branch = session.get_branch().await;
+            if let Some(ctx) = Arc::make_mut(&mut payload).as_object_mut() {
+                ctx.insert("sessionBranch".into(), Value::Array(branch));
+                ctx.insert(
+                    "projectTrusted".into(),
+                    Value::Bool(snapshot.project_trusted),
+                );
+            }
+        }
+        payload
+    }
+
     /// Obtain the context payload, using the cache when the generation matches.
     ///
     /// On cache miss the context is rebuilt from the current inner state and
@@ -5533,7 +5560,7 @@ impl ExtensionManager {
         event: ExtensionEventName,
         data: Option<Value>,
         timeout_ms: u64,
-        context_usage: Option<ExtensionContextUsage>,
+        request: Option<ContextRequest>,
     ) -> Result<Option<Value>> {
         box_send_future(async move {
             let started_at = Instant::now();
@@ -5589,16 +5616,25 @@ impl ExtensionManager {
                 "Extension event dispatch start"
             );
 
-            // --- Use cached context when generation hasn't changed ---
-            let mut ctx_payload = self.get_or_build_ctx_payload().await?;
-            if let Some(usage) = context_usage {
-                // This request's estimate must never enter the generation-cached
-                // base context: messages can advance without registry mutations,
-                // and other events must not inherit another request's usage.
-                if let Some(ctx) = Arc::make_mut(&mut ctx_payload).as_object_mut() {
-                    ctx.insert("contextUsage".into(), json!(usage));
+            // The registry generation does not track transcript appends.
+            // Paging must see the active branch as of this provider request.
+            let ctx_payload = if event == ExtensionEventName::Context {
+                if let Some(actions) = self.host_actions() {
+                    actions.refresh_model_catalog()?;
                 }
-            }
+                let snapshot = self.read_snapshot();
+                let mut payload = Self::build_ctx_payload(&snapshot).await;
+                if let Some(request) = request {
+                    payload["requestTools"] = Value::Array(request.tools);
+                    payload["requestSystemPrompt"] = Value::String(request.system_prompt);
+                    if let Some(usage) = request.usage {
+                        payload["contextUsage"] = json!(usage);
+                    }
+                }
+                Arc::new(payload)
+            } else {
+                self.get_or_build_ctx_payload().await?
+            };
 
             let event_payload = match data {
                 None => json!({ "type": event_name }),
@@ -5625,6 +5661,11 @@ impl ExtensionManager {
                         timeout_ms,
                     )
                     .await?;
+                if event == ExtensionEventName::Context
+                    && js_response.get("__pi_context_aborted") == Some(&Value::Bool(true))
+                {
+                    return Ok(Some(js_response));
+                }
                 Some(js_response)
             } else {
                 None
@@ -5803,10 +5844,21 @@ impl ExtensionManager {
         &self,
         data: Value,
         usage: Option<ExtensionContextUsage>,
+        tools: Vec<Value>,
+        system_prompt: String,
         timeout_ms: u64,
     ) -> Result<Option<Value>> {
-        self.dispatch_event_value(ExtensionEventName::Context, Some(data), timeout_ms, usage)
-            .await
+        self.dispatch_event_value(
+            ExtensionEventName::Context,
+            Some(data),
+            timeout_ms,
+            Some(ContextRequest {
+                usage,
+                tools,
+                system_prompt,
+            }),
+        )
+        .await
     }
 
     /// Dispatch `user_bash` for a `!command` the user typed. A hook that ran

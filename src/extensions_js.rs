@@ -24959,7 +24959,8 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
         if self.owner_extension_id.as_deref() == Some(owner)
             && let Some(dir) = self.agent_directory()
         {
-            self.module_state.borrow_mut().persistent_storage.settings_section =
+            let mut state = self.module_state.borrow_mut();
+            state.persistent_storage.settings_section =
                 Some((owner.to_owned(), dir.join("settings.json"), key));
         }
     }
@@ -25047,7 +25048,11 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
         if sanitized_id.is_empty() {
             return None;
         }
-        Some(self.agent_directory()?.join("extension-data").join(sanitized_id))
+        Some(
+            self.agent_directory()?
+                .join("extension-data")
+                .join(sanitized_id),
+        )
     }
 
     fn agent_directory(&self) -> Option<PathBuf> {
@@ -29447,6 +29452,13 @@ function __pi_make_extension_ctx(ctx_payload) {
         }
     }
 
+    // Session headers may only provide the model ID and provider. Use this
+    // request's window when available, without altering the persisted model.
+    if (contextUsage && model && typeof model === 'object' && model.contextWindow == null) {
+        model = { ...model, contextWindow: contextUsage.contextWindow };
+    }
+    const requestPrompt = typeof ctx_payload?.requestSystemPrompt === 'string'
+        ? ctx_payload.requestSystemPrompt : undefined;
     __pi_host_tool_catalog = {
         extensions: Array.isArray(ctx_payload?.extensionTools) ? ctx_payload.extensionTools : [],
         request: Array.isArray(ctx_payload?.requestTools) ? ctx_payload.requestTools : null,
@@ -29476,7 +29488,7 @@ function __pi_make_extension_ctx(ctx_payload) {
         sessionManager: sessionManager,
         isProjectTrusted: () => projectTrusted,
         model: model,
-        getSystemPrompt: () => __pi_current_system_prompt,
+        getSystemPrompt: () => requestPrompt ?? __pi_current_system_prompt,
         getContextUsage: () => contextUsage === undefined ? undefined : { ...contextUsage },
         modelRegistry: {
             // Synchronous catalog lookup (upstream ModelRegistry.find parity,
@@ -29664,17 +29676,21 @@ const __pi_tool_result_json = globalThis.__pi_tool_result_json_native;
 	    if (eventName === 'context') {
 	        const base = event_payload && typeof event_payload === 'object' ? event_payload : {};
 	        let currentMessages = Array.isArray(base.messages) ? base.messages : [];
+	        let aborted = false;
+	        const abort = () => { aborted = true; };
 	        for (const entry of handlers) {
 	            const handler = entry && entry.handler;
 	            if (typeof handler !== 'function') continue;
 	            const event = Object.assign({ type: 'context' }, base, { messages: currentMessages });
 	            let result = undefined;
 	            try {
-	                result = await __pi_with_extension_async(entry.extensionId, () => handler(event, ctx));
+	                result = await __pi_with_extension_async(entry.extensionId, () => handler(event, { ...ctx, abort }));
 	            } catch (e) {
 	                try { globalThis.console && globalThis.console.error && globalThis.console.error('Event handler error:', eventName, entry.extensionId, e); } catch (_e) {}
+	                if (aborted) return { __pi_context_aborted: true };
 	                continue;
 	            }
+	            if (aborted) return { __pi_context_aborted: true };
 	            // A void handler keeps prior rewrites, including in-place array
 	            // changes. Each subsequent handler sees the current messages.
 	            if (Array.isArray(event.messages)) currentMessages = event.messages;
@@ -35077,8 +35093,8 @@ mod tests {
         // active native codec and any backpressured write acknowledgement.
         (
             BRIDGE_RECEIPT,
-            342_917,
-            "c26851c5f0e20e8ed40c6f68daf7aa38b7240683321cbccd036a73c19040953a",
+            343_622,
+            "62b63e4e1be712e3fad4a110bdf4516d62878a1bfc13740fa9bb901d36aa1197",
         ),
         // Demand-driven file reads add byte ranges and owned descriptor cleanup.
         // Incremental write acknowledgements, descriptor ownership and amortized

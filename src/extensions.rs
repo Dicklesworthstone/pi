@@ -17309,6 +17309,9 @@ async fn dispatch_extension_event_across_shards_until(
                 else {
                     continue;
                 };
+                if value.get("__pi_context_aborted") == Some(&Value::Bool(true)) {
+                    return Ok(value);
+                }
                 let next = if value.is_array() {
                     Some(value)
                 } else {

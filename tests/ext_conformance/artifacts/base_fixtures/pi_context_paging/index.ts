@@ -24,7 +24,10 @@ export default function contextPaging(pi: ExtensionAPI) {
     label: "History search",
     description: "Search saved history",
     parameters: { type: "object", properties: { query: { type: "string" } } },
-    execute: async () => ({ content: [], details: {} }),
+    execute: async (_id, _input, _signal, _update, ctx) => ({
+      content: [],
+      details: ctx.sessionManager.buildSessionProjection().messages.map(m => m.content),
+    }),
   });
 
   let budget: number;
@@ -47,6 +50,10 @@ export default function contextPaging(pi: ExtensionAPI) {
     // A detached Promise could finish before the command, but not before this hook.
     ready = enabled !== undefined;
   });
+
+  pi.on("context", (_event, ctx) => ({
+    messages: ctx.sessionManager.buildSessionProjection().messages,
+  }));
 
   pi.registerCommand("context-paging", {
     description: "Report paging state and saved history",

@@ -23433,6 +23433,7 @@ pub struct PiJsRuntime<C: SchedulerClock = WallClock> {
     owner_extension_id: Option<Arc<str>>,
     sqlite_state: Rc<RefCell<sqlite::SqliteRuntime>>,
     compression_state: Rc<RefCell<compression::CompressionRuntime>>,
+    crypto_state: Rc<RefCell<crate::crypto_shim::AsyncCryptoRuntime>>,
     process_sessions: process_session::ProcessSessions,
 }
 
@@ -23785,6 +23786,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
             owner_extension_id,
             sqlite_state: Rc::new(RefCell::new(sqlite::SqliteRuntime::default())),
             compression_state: Rc::new(RefCell::new(compression::CompressionRuntime::default())),
+            crypto_state: Rc::new(RefCell::new(crate::crypto_shim::AsyncCryptoRuntime::default())),
             process_sessions,
         };
 
@@ -23860,6 +23862,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     pub(crate) fn cancel_native_resources_for_quarantine(&self) {
         self.process_sessions.close_all();
         self.compression_state.borrow_mut().retire();
+        self.crypto_state.borrow_mut().retire();
         self.sqlite_state.borrow_mut().retire();
         let streams = std::mem::take(&mut *self.deferred_hostcalls.borrow_mut());
         drop(streams);
@@ -23876,6 +23879,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     pub async fn scrub_for_cold_drop(&self) -> Result<PiJsRealmScrubReport> {
         self.process_sessions.close_all();
         self.compression_state.borrow_mut().retire();
+        self.crypto_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -24118,6 +24122,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     fn reset_host_bookkeeping_before_drop(&self) {
         self.process_sessions.close_all();
         self.compression_state.borrow_mut().retire();
+        self.crypto_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -27174,6 +27179,13 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
 
                 // Register crypto hostcalls for node:crypto module
                 crate::crypto_shim::register_crypto_hostcalls(&global)?;
+                // Callback work belongs to this realm, like owned timers.
+                // An invocation fence also closes on successful hook return,
+                // so capturing it would cancel valid background callbacks.
+                crate::crypto_shim::register_async_crypto_hostcalls(
+                    &global,
+                    Rc::clone(&self.crypto_state),
+                )?;
 
                 // Inject WebAssembly polyfill (wasmtime-backed) when wasm-host feature is enabled
                 #[cfg(feature = "wasm-host")]
@@ -27822,6 +27834,7 @@ function __pi_reset_extension_runtime_state(bridge_secret) {
     __pi_map_clear_primordial(__pi_tasks);
     __pi_map_clear_primordial(__pi_pending_hostcalls);
     __pi_map_clear_primordial(__pi_timer_callbacks);
+    globalThis.__pi_crypto_async_runtime.resetCallbacks(bridge_secret);
     __pi_timer_runtime.reset(bridge_secret);
     __pi_map_clear_primordial(__pi_event_listeners);
     __pi_map_clear_primordial(__pi_event_batch_contexts);
@@ -32879,6 +32892,117 @@ const __pi_timer_runtime = (() => {
         },
     });
 })();
+
+// Crypto completions use the actor's owned timers and captured host logger.
+// User callbacks run only after a terminal result has been consumed, outside
+// computation/decoding error handling, so throwing can never invoke them twice.
+Object.defineProperty(globalThis, '__pi_crypto_async_runtime', {
+    value: (() => {
+        let callbackEpoch = 0;
+        const pbkdf2 = globalThis.__pi_crypto_pbkdf2_async_native;
+        const scrypt = globalThis.__pi_crypto_scrypt_async_native;
+        const poll = globalThis.__pi_crypto_kdf_poll_native;
+        const cancel = globalThis.__pi_crypto_kdf_cancel_native;
+        const schedule = __pi_timer_runtime.setTimeout;
+        const clear = __pi_timer_runtime.clear;
+        const report = globalThis.__pi_console_output_native;
+        const parse = JSON.parse;
+        const stringify = String;
+        const ErrorType = Error;
+        const TypeErrorType = TypeError;
+        return Object.freeze({
+            submit(kind, args, callback, decodeHex) {
+                const native = kind === 'pbkdf2' ? pbkdf2 : kind === 'scrypt' ? scrypt : null;
+                if (typeof native !== 'function' || typeof poll !== 'function' ||
+                    typeof cancel !== 'function') {
+                    throw new ErrorType('Asynchronous crypto host support is unavailable');
+                }
+                if (typeof callback !== 'function' || typeof decodeHex !== 'function') {
+                    throw new TypeErrorType('Crypto callback and decoder must be functions');
+                }
+                const owner = __pi_get_current_extension_id();
+                const scheduledEpoch = callbackEpoch;
+                let settled = false;
+                let jobId;
+
+                const deliver = (args) => {
+                    const invoke = () => {
+                        try { __pi_reflect_apply_primordial(callback, undefined, args); }
+                        catch (error) {
+                            // Coercion may run guest code, so retain the owner
+                            // while reporting through the immutable host path.
+                            let message;
+                            try { message = stringify(error); }
+                            catch (_) { message = '<unprintable callback error>'; }
+                            report('error', 'Crypto callback error: ' + message);
+                        }
+                    };
+                    try {
+                        if (owner) __pi_with_extension_sync(owner, invoke);
+                        else {
+                            if (__pi_get_current_extension_id()) {
+                                report('error', 'Unowned crypto callback cannot borrow extension authority');
+                                return;
+                            }
+                            invoke();
+                        }
+                    } catch (_) {
+                        report('error', 'Crypto callback dispatch failed: extension scope unavailable');
+                    }
+                };
+                const check = () => {
+                    if (settled) return;
+                    if (scheduledEpoch !== callbackEpoch) {
+                        settled = true;
+                        cancel(jobId);
+                        return;
+                    }
+                    let args;
+                    try {
+                        const terminal = poll(jobId);
+                        if (terminal === null || terminal === undefined) {
+                            schedule(check, 1);
+                            return;
+                        }
+                        // Settle before decoder or callback code can re-enter.
+                        settled = true;
+                        const result = parse(terminal);
+                        // Provider cleanup may briefly pump a quarantined
+                        // realm. Retirement is silent even in that cleanup.
+                        if (result && result.retired === true) return;
+                        if (result && typeof result.error === 'string') {
+                            args = [new ErrorType(result.error)];
+                        } else if (result && typeof result.value === 'string') {
+                            args = [null, decodeHex(result.value)];
+                        } else {
+                            args = [new ErrorType('Invalid asynchronous crypto result')];
+                        }
+                    } catch (error) {
+                        settled = true;
+                        cancel(jobId);
+                        args = [error];
+                    }
+                    // A decoder can run guest code and initiate teardown.
+                    if (scheduledEpoch === callbackEpoch) deliver(args);
+                };
+                // Reserve delivery before admitting native work. If native
+                // validation/admission throws, no callback or timer survives.
+                const timer = schedule(check, 1);
+                try { jobId = __pi_reflect_apply_primordial(native, undefined, args); }
+                catch (error) {
+                    settled = true;
+                    clear(timer);
+                    throw error;
+                }
+            },
+            resetCallbacks(secret) {
+                __pi_require_bridge_secret(secret);
+                callbackEpoch++;
+            },
+        });
+    })(),
+    writable: false, configurable: false, enumerable: false,
+});
 
 // Filesystem pollers capture this narrow capability before extension code can
 // replace global timers. It captures the caller's existing timer authority;

@@ -15,6 +15,9 @@ use scrypt::{Params as ScryptParams, scrypt};
 use sha2::{Digest, Sha256, Sha384};
 use uuid::Builder;
 
+mod async_kdf;
+pub(crate) use async_kdf::{AsyncCryptoRuntime, register_async_crypto_hostcalls};
+
 const KDF_MAX_OUTPUT_BYTES: usize = 1_048_576; // 1MB
 const KDF_MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
 const KDF_MAX_SCRYPT_LOG_N: u8 = 20; // N <= 2^20
@@ -1035,33 +1038,38 @@ export function getHashes() {
   return ['md5', 'sha1', 'sha256', 'sha384', 'sha512'];
 }
 
-export function pbkdf2Sync(password, salt, iterations, keylen, digest) {
+function preparePbkdf2(password, salt, iterations, keylen, digest, apiName) {
   const algo = normalizeDigestName(digest);
   if (!Number.isSafeInteger(iterations) || iterations <= 0) {
-    throw new Error('pbkdf2Sync: iterations must be a positive integer');
+    throw new Error(`${apiName}: iterations must be a positive integer`);
   }
   if (!Number.isSafeInteger(keylen) || keylen <= 0) {
-    throw new Error('pbkdf2Sync: keylen must be a positive integer');
+    throw new Error(`${apiName}: keylen must be a positive integer`);
   }
   if (iterations > 1000000) {
-    throw new Error('pbkdf2Sync: iterations must be <= 1000000');
+    throw new Error(`${apiName}: iterations must be <= 1000000`);
   }
   if (keylen > 1048576) {
-    throw new Error('pbkdf2Sync: keylen must be <= 1048576');
+    throw new Error(`${apiName}: keylen must be <= 1048576`);
   }
+  return [toUint8Array(password), toUint8Array(salt), iterations, keylen, algo];
+}
+
+function requireAsyncCryptoRuntime(apiName) {
+  const runtime = globalThis.__pi_crypto_async_runtime;
+  if (!runtime || typeof runtime.submit !== 'function') {
+    throw new Error(`${apiName}: asynchronous crypto runtime is unavailable`);
+  }
+  return runtime;
+}
+
+export function pbkdf2Sync(password, salt, iterations, keylen, digest) {
+  const args = preparePbkdf2(password, salt, iterations, keylen, digest, 'pbkdf2Sync');
   const pbkdf2Native = requireCryptoHostcall(
     '__pi_crypto_pbkdf2_native',
     'pbkdf2Sync',
   );
-  const hex = pbkdf2Native(
-    toUint8Array(password),
-    toUint8Array(salt),
-    iterations,
-    keylen,
-    algo,
-    'hex',
-  );
-  return hexToBuffer(hex);
+  return hexToBuffer(pbkdf2Native(...args, 'hex'));
 }
 
 export function pbkdf2(password, salt, iterations, keylen, digest, callback) {
@@ -1072,12 +1080,8 @@ export function pbkdf2(password, salt, iterations, keylen, digest, callback) {
   if (typeof callback !== 'function') {
     throw new Error('pbkdf2: callback is required');
   }
-  try {
-    const value = pbkdf2Sync(password, salt, iterations, keylen, digest);
-    callback(null, value);
-  } catch (e) {
-    callback(e);
-  }
+  const args = preparePbkdf2(password, salt, iterations, keylen, digest, 'pbkdf2');
+  requireAsyncCryptoRuntime('pbkdf2').submit('pbkdf2', args, callback, hexToBuffer);
 }
 
 export function createCipheriv(algorithm, key, iv) {
@@ -1169,12 +1173,12 @@ export function createDecipheriv(algorithm, key, iv) {
   };
 }
 
-export function scryptSync(password, salt, keylen, options) {
+function prepareScrypt(password, salt, keylen, options, apiName) {
   if (!Number.isSafeInteger(keylen) || keylen <= 0) {
-    throw new Error('scryptSync: keylen must be a positive integer');
+    throw new Error(`${apiName}: keylen must be a positive integer`);
   }
   if (keylen > 1048576) {
-    throw new Error('scryptSync: keylen must be <= 1048576');
+    throw new Error(`${apiName}: keylen must be <= 1048576`);
   }
   let encoding;
   let opts = {};
@@ -1192,55 +1196,56 @@ export function scryptSync(password, salt, keylen, options) {
   const r = Number.isSafeInteger(opts.r) ? opts.r : 8;
   const p = Number.isSafeInteger(opts.p) ? opts.p : 1;
   if (r <= 0 || p <= 0) {
-    throw new Error('scryptSync: r/p must be positive integers');
+    throw new Error(`${apiName}: r/p must be positive integers`);
   }
   if (!Number.isSafeInteger(nRaw) || nRaw <= 1) {
-    throw new Error('scryptSync: N must be an integer > 1');
+    throw new Error(`${apiName}: N must be an integer > 1`);
   }
   const logN = Math.log2(nRaw);
   if (!Number.isFinite(logN) || Math.floor(logN) !== logN) {
-    throw new Error('scryptSync: N must be a power of two');
+    throw new Error(`${apiName}: N must be a power of two`);
   }
   if (logN > 20) {
-    throw new Error('scryptSync: N must be <= 2^20');
+    throw new Error(`${apiName}: N must be <= 2^20`);
   }
   if (r > 16 || p > 16) {
-    throw new Error('scryptSync: r/p must be <= 16');
+    throw new Error(`${apiName}: r/p must be <= 16`);
   }
   const maxMem = 32 * 1024 * 1024;
   const n = 1 << logN;
   const memBytes = 128 * r * n * p;
   if (memBytes > maxMem) {
-    throw new Error(`scryptSync: parameters exceed memory limit (${maxMem} bytes)`);
+    throw new Error(`${apiName}: parameters exceed memory limit (${maxMem} bytes)`);
   }
+  return {
+    args: [toUint8Array(password), toUint8Array(salt), keylen, logN, r, p],
+    encoding,
+  };
+}
+
+export function scryptSync(password, salt, keylen, options) {
+  const { args, encoding } = prepareScrypt(password, salt, keylen, options, 'scryptSync');
   const scryptNative = requireCryptoHostcall(
     '__pi_crypto_scrypt_native',
     'scryptSync',
   );
-  const hex = scryptNative(
-    toUint8Array(password),
-    toUint8Array(salt),
-    keylen,
-    logN,
-    r,
-    p,
-    'hex',
-  );
-  const buffer = hexToBuffer(hex);
+  const buffer = hexToBuffer(scryptNative(...args, 'hex'));
   return encoding ? buffer.toString(encoding) : buffer;
 }
 
 export function scrypt(password, salt, keylen, options, callback) {
-  if (typeof options === 'function') { callback = options; }
+  if (typeof options === 'function') {
+    callback = options;
+    options = undefined;
+  }
   if (typeof callback !== 'function') {
     throw new Error('scrypt: callback is required');
   }
-  try {
-    const value = scryptSync(password, salt, keylen, options);
-    callback(null, value);
-  } catch (e) {
-    callback(e);
-  }
+  const { args, encoding } = prepareScrypt(password, salt, keylen, options, 'scrypt');
+  requireAsyncCryptoRuntime('scrypt').submit('scrypt', args, callback, (hex) => {
+    const buffer = hexToBuffer(hex);
+    return encoding ? buffer.toString(encoding) : buffer;
+  });
 }
 
 export function generateKeyPairSync() { unsupportedCryptoApi('generateKeyPairSync'); }

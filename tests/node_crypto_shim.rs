@@ -1,9 +1,9 @@
 //! Unit tests for the node:crypto shim (bd-1av0.3).
 //!
 //! Tests verify that `createHash`, `createHmac`, `randomUUID`, `randomBytes`,
-//! `randomInt`, `timingSafeEqual`, and `getHashes` produce output matching
-//! Node.js semantics. Crypto operations delegate to real Rust crates (sha2,
-//! sha1, md-5, hmac) via hostcalls registered on the `QuickJS` runtime.
+//! `randomInt`, `timingSafeEqual`, `getHashes`, and the key-derivation callbacks
+//! produce output matching Node.js semantics. Crypto operations delegate to real
+//! Rust crates via hostcalls registered on the production extension runtime.
 
 mod common;
 
@@ -12,7 +12,8 @@ use pi::extensions::{
 };
 use pi::extensions_js::PiJsRuntimeConfig;
 use pi::tools::ToolRegistry;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use tracing_subscriber::layer::SubscriberExt;
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -70,6 +71,7 @@ const {{
   pbkdf2Sync,
   pbkdf2,
   scryptSync,
+  scrypt,
   createCipheriv,
   createDecipheriv,
   sign,
@@ -77,10 +79,10 @@ const {{
 }} = crypto;
 
 export default function activate(pi) {{
-  pi.on("agent_start", (event, ctx) => {{
+  pi.on("agent_start", async (event, ctx) => {{
     let result;
     try {{
-      result = String({js_expr});
+      result = String(await ({js_expr}));
     }} catch (e) {{
       result = "ERROR:" + e.message;
     }}
@@ -106,6 +108,138 @@ fn eval_crypto(js_expr: &str) -> String {
     response
         .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(String::from))
         .unwrap_or_else(|| "NO_RESPONSE".to_string())
+}
+
+/// Capture the native error reporter across the production actor thread.
+/// A thread-local subscriber would only see the test caller, not that actor.
+/// Unique sentinels keep parallel crypto tests from sharing observations.
+fn crypto_callback_errors() -> &'static Arc<Mutex<Vec<String>>> {
+    static ERRORS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+    ERRORS.get_or_init(|| {
+        struct Capture(Arc<Mutex<Vec<String>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() != "pijs.console"
+                    || *event.metadata().level() != tracing::Level::ERROR
+                {
+                    return;
+                }
+                struct Message(String);
+                impl tracing::field::Visit for Message {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                if message.0.contains("pi-crypto-callback-") {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(message.0);
+                }
+            }
+        }
+
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&errors)));
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("install the crypto test binary's native callback error collector");
+        errors
+    })
+}
+
+/// Exercise a real asynchronous derivation, including a user callback that throws.
+fn assert_async_crypto_callback_once(name: &str, operation: &str, expected_key: Option<&str>) {
+    let errors = crypto_callback_errors();
+    let sentinel = format!("pi-crypto-callback-{name}-{}", uuid::Uuid::new_v4());
+    let sentinel_json = serde_json::to_string(&sentinel).expect("callback sentinel JSON");
+    let result = eval_crypto(&format!(
+        r#"(async () => {{
+        const events = ["before"];
+        const deliveries = [];
+        let returned = false;
+        let intercepted = 0;
+        console.error = () => {{ intercepted++; }};
+        let finish;
+        const completed = new Promise(resolve => {{ finish = resolve; }});
+        const callback = (error, value) => {{
+            events.push("callback");
+            deliveries.push({{
+                error: error == null ? null : String(error),
+                key: value === undefined ? null : value.toString("hex"),
+                afterReturn: returned,
+            }});
+            finish();
+            if (deliveries.length === 1) throw new Error({sentinel_json});
+        }};
+        const returnValue = {operation};
+        returned = true;
+        events.push("returned");
+        await completed;
+        const followup = await new Promise((resolve, reject) => {{
+            pbkdf2("password", "salt", 1, 16, "sha256", (error, value) => {{
+                if (error) reject(error);
+                else resolve(value.toString("hex"));
+            }});
+        }});
+        return JSON.stringify({{
+            events, deliveries, followup, intercepted,
+            returnedUndefined: returnValue === undefined,
+        }});
+    }})()"#,
+    ));
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("{name}: invalid callback result {result:?}: {error}"));
+    assert_eq!(
+        result["events"],
+        serde_json::json!(["before", "returned", "callback"]),
+        "{name}: {result}"
+    );
+    let deliveries = result["deliveries"].as_array().expect("callback deliveries");
+    assert_eq!(deliveries.len(), 1, "{name}: {result}");
+    assert_eq!(deliveries[0]["afterReturn"], true, "{name}: {result}");
+    if let Some(key) = expected_key {
+        assert!(deliveries[0]["error"].is_null(), "{name}: {result}");
+        assert_eq!(deliveries[0]["key"], key, "{name}: {result}");
+    } else {
+        assert!(
+            deliveries[0]["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{name}: {result}"
+        );
+        assert!(deliveries[0]["key"].is_null(), "{name}: {result}");
+    }
+    assert_eq!(result["returnedUndefined"], true, "{name}: {result}");
+    assert_eq!(result["intercepted"], 0, "{name}: {result}");
+    assert_eq!(
+        result["followup"], "120fb6cffcf8b32c43e7225256c4f837",
+        "a throwing {name} callback must not stall later work: {result}"
+    );
+    let errors = errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let observed: Vec<&String> = errors
+        .iter()
+        .filter(|message| message.contains(&sentinel))
+        .collect();
+    assert_eq!(observed.len(), 1, "{name}: host callback errors: {observed:?}");
+    assert!(
+        observed[0].contains("Crypto callback error:"),
+        "{name}: user exception must reach the native callback reporter: {observed:?}"
+    );
 }
 
 /// Evaluate the production `node:crypto` module in a bare `QuickJS` context.
@@ -684,17 +818,242 @@ fn pbkdf2_sync_accepts_digest_variants() {
 #[test]
 fn pbkdf2_async_derives_expected_key() {
     let result = eval_crypto(
-        r#"(() => {
-        let outcome = "no-callback";
+        r#"new Promise((resolve, reject) => {
         pbkdf2("password", "salt", 1000, 16, "sha256", (err, value) => {
-            outcome = err ? "threw:" + err.message : value.toString("hex");
+            if (err) reject(err);
+            else resolve(value.toString("hex"));
         });
-        return outcome;
-    })()"#,
+    })"#,
     );
     assert_eq!(
         result, "632c2812e46d4604102ba7618e9d6d7d",
         "pbkdf2 async derived key mismatch"
+    );
+}
+
+#[test]
+fn kdf_callbacks_are_deferred_once_and_report_user_exceptions() {
+    for (name, operation, key) in [
+        (
+            "pbkdf2",
+            r#"pbkdf2("password", "salt", 1, 16, "sha256", callback)"#,
+            "120fb6cffcf8b32c43e7225256c4f837",
+        ),
+        (
+            "scrypt-options",
+            r#"scrypt("password", "salt", 16, { N: 16 }, callback)"#,
+            "f876178f94837d8721ec9d794a5e6232",
+        ),
+        (
+            "scrypt-default",
+            r#"scrypt("password", "salt", 16, callback)"#,
+            "745731af4484f323968969eda289aeee",
+        ),
+    ] {
+        assert_async_crypto_callback_once(name, operation, Some(key));
+    }
+}
+
+#[test]
+fn pbkdf2_computation_failure_is_delivered_once_asynchronously() {
+    // Node accepts shake128 as a digest name, then reports its unsupported
+    // PBKDF2 computation asynchronously. Pi's native engine also cannot derive
+    // it; the specific engine error text is deliberately not part of this test.
+    assert_async_crypto_callback_once(
+        "pbkdf2-failure",
+        r#"pbkdf2("password", "salt", 1, 16, "shake128", callback)"#,
+        None,
+    );
+}
+
+#[test]
+fn callback_kdf_outlives_a_successfully_returned_event_handler() {
+    for (name, operation, key) in [
+        (
+            "pbkdf2",
+            r#"pbkdf2("password", "salt", 1000, 16, "sha256", callback)"#,
+            "632c2812e46d4604102ba7618e9d6d7d",
+        ),
+        (
+            "scrypt-options",
+            r#"scrypt("password", "salt", 16, { N: 16 }, callback)"#,
+            "f876178f94837d8721ec9d794a5e6232",
+        ),
+        (
+            "scrypt-default",
+            r#"scrypt("password", "salt", 16, callback)"#,
+            "745731af4484f323968969eda289aeee",
+        ),
+    ] {
+        let harness = common::TestHarness::new("crypto_callback_after_event");
+        let source = format!(
+            r#"
+import {{ pbkdf2, scrypt }} from "node:crypto";
+export default function activate(pi) {{
+    let calls = 0;
+    let returned = false;
+    let finish;
+    const completed = new Promise(resolve => {{ finish = resolve; }});
+    pi.on("agent_start", () => {{
+        const callback = (error, value) => {{
+            calls++;
+            finish({{
+                error: error == null ? null : String(error),
+                key: value === undefined ? null : value.toString("hex"),
+                afterReturn: returned,
+            }});
+        }};
+        const returnValue = {operation};
+        returned = true;
+        return {{ submitted: returnValue === undefined }};
+    }});
+    pi.registerCommand("crypto-completion", {{
+        handler: async () => ({{ delivery: await completed, calls }}),
+    }});
+}}
+"#
+        );
+        let manager = load_ext(&harness, &source);
+        let submitted = common::run_async({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .dispatch_event_with_response(ExtensionEventName::AgentStart, None, 10_000)
+                    .await
+                    .expect("submit callback KDF from synchronous handler")
+            }
+        })
+        .expect("synchronous submission response");
+        assert_eq!(submitted["submitted"], true, "{name}: {submitted}");
+        // The first handler has returned to Rust. A fresh command must still be
+        // able to await its extension-owned request; normal return is not abort.
+        let result = common::run_async({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .execute_command("crypto-completion", "", 10_000)
+                    .await
+                    .expect("observe callback from a later command")
+            }
+        });
+        assert_eq!(result["calls"], 1, "{name}: {result}");
+        assert!(result["delivery"]["error"].is_null(), "{name}: {result}");
+        assert_eq!(result["delivery"]["key"], key, "{name}: {result}");
+        assert_eq!(result["delivery"]["afterReturn"], true, "{name}: {result}");
+        common::run_async(async move {
+            assert!(manager.shutdown(std::time::Duration::from_secs(2)).await);
+        });
+    }
+}
+
+#[test]
+fn async_kdf_validation_errors_throw_without_callback_delivery() {
+    let result = eval_crypto(
+        r#"(async () => {
+        const callbacks = [];
+        const checks = [];
+        for (const [name, operation] of [
+            ["pbkdf2 iterations", cb => pbkdf2("password", "salt", 0, 16, "sha256", cb)],
+            ["pbkdf2 keylen", cb => pbkdf2("password", "salt", 1, -1, "sha256", cb)],
+            ["scrypt keylen", cb => scrypt("password", "salt", -1, cb)],
+            ["scrypt N", cb => scrypt("password", "salt", 16, { N: 3 }, cb)],
+            ["scrypt r", cb => scrypt("password", "salt", 16, { N: 16, r: -1 }, cb)],
+            ["pbkdf2 callback", () => pbkdf2("password", "salt", 1, 16, "sha256")],
+            ["scrypt callback", () => scrypt("password", "salt", 16, { N: 16 })],
+        ]) {
+            const order = ["before"];
+            let failure = null;
+            try {
+                operation(() => callbacks.push(name));
+                order.push("returned");
+            } catch (error) {
+                order.push("throw");
+                failure = String(error);
+            }
+            checks.push({ name, order, failure });
+        }
+        const followup = await new Promise((resolve, reject) => {
+            pbkdf2("password", "salt", 1, 16, "sha256", (error, key) => {
+                if (error) reject(error);
+                else resolve(key.toString("hex"));
+            });
+        });
+        return JSON.stringify({ checks, callbacks, followup });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid validation result {result:?}: {error}"));
+    let checks = result["checks"].as_array().expect("validation cases");
+    assert_eq!(checks.len(), 7, "{result}");
+    for check in checks {
+        assert_eq!(check["order"], serde_json::json!(["before", "throw"]));
+        assert!(
+            check["failure"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "validation must synchronously throw: {check}"
+        );
+    }
+    assert_eq!(result["callbacks"], serde_json::json!([]), "{result}");
+    assert_eq!(result["followup"], "120fb6cffcf8b32c43e7225256c4f837");
+}
+
+#[test]
+fn async_kdf_requests_snapshot_buffer_views_and_options() {
+    let result = eval_crypto(
+        r#"(async () => {
+        const results = [];
+        for (const name of ["pbkdf2", "scrypt-options", "scrypt-default"]) {
+            const passwordStorage = Buffer.from("!password?");
+            const saltStorage = new Uint8Array(Buffer.from("!salt?"));
+            const password = passwordStorage.subarray(1, 9);
+            const salt = saltStorage.subarray(1, 5);
+            const options = { N: 16, r: 8, p: 1 };
+            let returnValue;
+            const completed = new Promise((resolve, reject) => {
+                const callback = (error, key) => {
+                    if (error) reject(error);
+                    else resolve(key.toString("hex"));
+                };
+                if (name === "pbkdf2") {
+                    returnValue = pbkdf2(password, salt, 1, 16, "sha256", callback);
+                } else if (name === "scrypt-options") {
+                    returnValue = scrypt(password, salt, 16, options, callback);
+                } else {
+                    returnValue = scrypt(password, salt, 16, callback);
+                }
+            });
+            passwordStorage.fill(0);
+            saltStorage.fill(0);
+            options.N = 3;
+            options.r = 0;
+            options.p = 0;
+            results.push({ name, key: await completed, returnedUndefined: returnValue === undefined });
+        }
+        return JSON.stringify(results);
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid input snapshot result {result:?}: {error}"));
+    assert_eq!(
+        result,
+        serde_json::json!([
+            {
+                "name": "pbkdf2",
+                "key": "120fb6cffcf8b32c43e7225256c4f837",
+                "returnedUndefined": true,
+            },
+            {
+                "name": "scrypt-options",
+                "key": "f876178f94837d8721ec9d794a5e6232",
+                "returnedUndefined": true,
+            },
+            {
+                "name": "scrypt-default",
+                "key": "745731af4484f323968969eda289aeee",
+                "returnedUndefined": true,
+            },
+        ])
     );
 }
 

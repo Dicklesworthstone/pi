@@ -336,14 +336,17 @@ globalThis.__httpLifecycleCases = async function(http) {
       check(events.errors.length === 1, 'failure reported');
     });
     await run('finish listener failure aborts pending headers', async () => {
+      const dispatch = deferred();
       let signal;
       globalThis.__httpLifecycleFetch = (_url, options) => {
-        signal = options.signal; return new Promise(() => {});
+        signal = options.signal; return dispatch.promise;
       };
       const req = http.request('https://relay.invalid/');
       const events = observe(req);
       req.on('finish', () => { throw new Error('finish observer failed'); });
       req.end(); await flush();
+      check(events.closed === 0 && events.errors.length === 1 && signal.aborted, 'pending transport retains terminal ownership');
+      dispatch.reject(signal.reason); await flush();
       check(events.closed === 1 && events.errors.length === 1 && signal.aborted, 'pending transport cancelled');
     });
     await run('end listener failure still closes response and request', async () => {
@@ -477,6 +480,115 @@ globalThis.__httpLifecycleCases = async function(http) {
       check(body.state.cancels === 1 && body.state.reads === 0, 'late body disposed');
       check(responses === 0 && events.closed === 1 && events.errors.length === 0, 'no late response');
     });
+    for (const action of ['destroy', 'abort', 'timeout']) {
+      await run(`request ${action} waits for pending headers and late body disposal`, async () => {
+        const savedSet = globalThis.setTimeout, savedClear = globalThis.clearTimeout;
+        const timers = new Map();
+        let nextId = 0, signal, responses = 0;
+        globalThis.setTimeout = fn => { timers.set(++nextId, fn); return nextId; };
+        globalThis.clearTimeout = id => timers.delete(id);
+        const dispatch = deferred(), { body, acknowledgement } = delayedBody();
+        globalThis.__httpLifecycleFetch = (_url, options) => {
+          signal = options.signal; return dispatch.promise;
+        };
+        const req = http.request('https://relay.invalid/', { timeout: action === 'timeout' ? 25 : 0 }, () => responses++);
+        const events = observe(req);
+        try {
+          req.end(); await flush();
+          if (action === 'timeout') timers.values().next().value();
+          else if (action === 'abort') req.abort();
+          else req.destroy();
+          await flush();
+          check(req.destroyed && signal.aborted && events.closed === 0, 'abort fences promptly but cannot acknowledge a pending fetch');
+          check(timers.size === 0 && events.errors.length === Number(action === 'timeout'), 'timer retired and original failure preserved');
+          dispatch.resolve(response(body)); await flush();
+          check(body.state.cancels === 1 && body.state.reads === 0 && responses === 0, 'late response is cancelled without delivery or reading');
+          check(events.closed === 0 && body.state.releases === 0, 'terminal notification waits for late cancellation acknowledgement');
+          req.destroy(); req.abort(); await flush();
+          check(events.closed === 0 && body.state.cancels === 1, 'repeated stop cannot release or cancel the owner twice');
+          acknowledgement.resolve(); await flush();
+          check(events.closed === 1 && events.errors.length === Number(action === 'timeout'), 'one close after every admitted owner settles');
+          if (action === 'timeout') check(events.errors[0].code === 'ETIMEDOUT', 'timeout is not replaced by cleanup');
+        } finally {
+          dispatch.resolve(response(body)); acknowledgement.resolve(); req.destroy(); await flush();
+          globalThis.setTimeout = savedSet; globalThis.clearTimeout = savedClear;
+        }
+      });
+    }
+    for (const original of [false, true]) {
+      for (const synchronous of [false, true]) {
+        await run(`late body cancellation failure is retained (original=${original}, synchronous=${synchronous})`, async () => {
+          const dispatch = deferred(), acknowledgement = deferred();
+          const origin = new Error('caller rejected transfer'), cleanup = new Error('late body release failed');
+          let cancels = 0, readers = 0, responses = 0, cancellationReason;
+          const body = {
+            getReader() { readers++; throw new Error('cancelled body must not be read'); },
+            cancel(reason) {
+              cancels++; cancellationReason = reason;
+              if (synchronous) throw cleanup;
+              return acknowledgement.promise;
+            },
+          };
+          globalThis.__httpLifecycleFetch = () => dispatch.promise;
+          const req = http.request('https://relay.invalid/', () => responses++);
+          const events = observe(req), order = [];
+          req.on('error', () => order.push('error')); req.on('close', () => order.push('close'));
+          try {
+            req.end(); req.destroy(original ? origin : undefined); await flush();
+            check(events.closed === 0 && events.errors.length === Number(original), 'pending fetch keeps the first failure and defers close');
+            dispatch.resolve(response(body)); await flush();
+            if (!synchronous) {
+              check(events.closed === 0 && cancels === 1, 'asynchronous cleanup remains owned');
+              acknowledgement.reject(cleanup); await flush();
+            }
+            check(cancels === 1 && readers === 0 && responses === 0, 'late cancellation has exactly one owner');
+            check(cancellationReason === (original ? origin : undefined), 'cleanup receives the original request reason');
+            check(events.errors.length === 1 && events.errors[0] === (original ? origin : cleanup), 'first real failure is retained by identity');
+            check(events.closed === 1 && order.join(',') === 'error,close', 'cleanup failure precedes the only close');
+          } finally { dispatch.resolve(response(body)); acknowledgement.resolve(); req.destroy(); await flush(); }
+        });
+      }
+    }
+    for (const original of [false, true]) {
+      await run(`fetch rejection acknowledges requested cancellation (original=${original})`, async () => {
+        const dispatch = deferred(), origin = new Error('request stopped');
+        let signal;
+        globalThis.__httpLifecycleFetch = (_url, options) => { signal = options.signal; return dispatch.promise; };
+        const req = http.request('https://relay.invalid/');
+        const events = observe(req);
+        req.end(); req.destroy(original ? origin : undefined); await flush();
+        check(signal.aborted && events.closed === 0, 'signal cancellation is not transport completion');
+        dispatch.reject(signal.reason); await flush();
+        check(events.closed === 1 && events.errors.length === Number(original), 'expected abort rejection is not a second error');
+        if (original) check(events.errors[0] === origin, 'original request failure is retained');
+        req.destroy(); check(events.closed === 1, 'late destruction remains idempotent');
+      });
+    }
+    for (const synchronousFailure of [false, true]) {
+      await run(`transport can abort during dispatch (throws=${synchronousFailure})`, async () => {
+        const { body, acknowledgement } = delayedBody();
+        const req = http.request('https://relay.invalid/');
+        const events = observe(req);
+        let finishes = 0, responses = 0, closedDuringDispatch;
+        req.on('finish', () => finishes++); req.on('response', () => responses++);
+        globalThis.__httpLifecycleFetch = (_url, { signal }) => {
+          req.destroy();
+          closedDuringDispatch = events.closed;
+          if (synchronousFailure) throw signal.reason;
+          return response(body);
+        };
+        try {
+          req.end(); await flush();
+          check(closedDuringDispatch === 0, 'transport owner exists before reentrant cancellation');
+          if (!synchronousFailure) {
+            check(events.closed === 0 && body.state.cancels === 1, 'synchronous response retains asynchronous disposal');
+            acknowledgement.resolve(); await flush();
+          }
+          check(events.closed === 1 && events.errors.length === 0 && finishes === 0 && responses === 0, 'reentrant cancellation terminates once without false success events');
+          check(body.state.cancels === Number(!synchronousFailure), 'only an acquired response body is cancelled');
+        } finally { acknowledgement.resolve(); req.destroy(); await flush(); }
+      });
+    }
     for (const paused of [false, true]) {
       await run(`abort releases pending response (paused=${paused})`, async () => {
         const body = bodyFixture([], true);
@@ -982,7 +1094,7 @@ fn node_http_terminal_lifecycle_contract() {
                 .expect("results");
             if !result.is_null() {
                 let cases = result.as_array().expect("case array");
-                assert_eq!(cases.len(), 54, "all cases must finish: {result}");
+                assert_eq!(cases.len(), 65, "all cases must finish: {result}");
                 assert!(
                     cases.iter().all(|case| case["passed"] == true),
                     "lifecycle failure: {result}"

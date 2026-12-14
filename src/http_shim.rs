@@ -412,6 +412,8 @@ class ClientRequest extends HttpEventEmitter {
     this._bodyError = null;
     this._ended = false;
     this._sent = false;
+    this._dispatchPending = false;
+    this._closePending = false;
     this._finished = false;
     this._abortError = null;
     this._terminalError = null;
@@ -606,6 +608,12 @@ class ClientRequest extends HttpEventEmitter {
 
   _close() {
     if (this._closed) return;
+    this._clearTimeout();
+    // Aborting the fetch signal requests cancellation; its pending result
+    // still owns a possible late response body. Do not publish terminal
+    // completion until that result and any late-body disposal have settled.
+    if (this._dispatchPending) { this._closePending = true; return; }
+    this._closePending = false;
     this._closed = true;
     this.destroyed = true;
     this._responseBody = null;
@@ -685,6 +693,9 @@ class ClientRequest extends HttpEventEmitter {
           ? __pi_http_join_bytes(chunks) : chunks.join('');
         this._clearBody();
         const fetchHttp = globalThis.__pi_fetch_for_node_http || globalThis.fetch;
+        // Install the owner before invoking transport code, which can abort
+        // this request synchronously and still return an asynchronous body.
+        this._dispatchPending = true;
         const dispatch = fetchHttp(url, { method, headers, body, signal, timeout: this._timeoutMs || undefined });
         // Previously queued write callbacks must settle before finish. Schedule
         // finish before a synchronously available response can reach observers.
@@ -694,7 +705,17 @@ class ClientRequest extends HttpEventEmitter {
           try { this.emit('finish'); } catch (error) { this.destroy(error); }
         });
         Promise.resolve(dispatch).then(async (response) => {
-          if (this._aborted) { if (response.body) await response.body.cancel(); return; }
+          if (this._aborted) {
+            try {
+              if (response.body) await response.body.cancel(this._terminalError || undefined);
+            } catch (error) {
+              // A late body remains ours even though abort preceded headers.
+              // Preserve an earlier request error, but expose a cleanup
+              // failure when cancellation was otherwise successful.
+              this._finishDestroy(error instanceof Error ? error : new Error(String(error)));
+            }
+            return;
+          }
           // Take ownership before any header iterator or response listener
           // executes. A throw before getReader() used to orphan the body.
           this._responseBody = response.body;
@@ -711,12 +732,20 @@ class ClientRequest extends HttpEventEmitter {
           await incoming._deliverWeb(response.body, () => this._armTimeout());
         }).catch((error) => {
           if (!this._aborted) this.destroy(error instanceof Error ? error : new Error(String(error)));
-        }).finally(() => this._clearTimeout());
+        }).finally(() => {
+          this._dispatchPending = false;
+          this._clearTimeout();
+          if (this._closePending) this._close();
+        }).catch(() => {});
       } catch (err) {
+        this._dispatchPending = false;
         this._clearTimeout();
         // http.get(...).on('error', ...) must be able to observe preflight
         // failures too, without allowing the rejected request to reach I/O.
-        queueMicrotask(() => this.destroy(err));
+        queueMicrotask(() => {
+          if (this._aborted) this._close();
+          else this.destroy(err);
+        });
         return;
       }
     } else {

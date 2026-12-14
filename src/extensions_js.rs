@@ -10690,10 +10690,59 @@ export function truncateToVisualLines(text, maxLines = DEFAULT_MAX_LINES) {
   return lines.slice(0, Math.floor(maxLines)).join("\n");
 }
 
-export function estimateTokens(input) {
-  const raw = typeof input === "string" ? input : JSON.stringify(input ?? "");
-  // Deterministic rough heuristic (chars / 4).
-  return Math.max(1, Math.ceil(String(raw).length / 4));
+const ESTIMATED_IMAGE_CHARS = 4800;
+
+function estimateTextAndImageContentChars(content) {
+  if (typeof content === "string") return content.length;
+  let chars = 0;
+  for (const block of content) {
+    if (block.type === "text" && block.text) {
+      chars += block.text.length;
+    } else if (block.type === "image") {
+      chars += ESTIMATED_IMAGE_CHARS;
+    }
+  }
+  return chars;
+}
+
+export function estimateTokens(message) {
+  // Count model-visible content. Serializing the whole message incorrectly
+  // charges image encodings, reasoning signatures and tool-result details to
+  // the context budget, which can evict history or abort a paging request.
+  let chars = 0;
+  switch (message.role) {
+    case "system":
+      chars = estimateTextAndImageContentChars(message.content);
+      if (message.sections) {
+        for (const section of Object.values(message.sections)) {
+          if (section) chars += section.length;
+        }
+      }
+      if (message.toolsAdded) chars += JSON.stringify(message.toolsAdded).length;
+      return Math.ceil(chars / 4);
+    case "user":
+    case "custom":
+    case "toolResult":
+      return Math.ceil(estimateTextAndImageContentChars(message.content) / 4);
+    case "assistant":
+      for (const block of message.content) {
+        if (block.type === "text") {
+          chars += block.text.length;
+        } else if (block.type === "thinking") {
+          chars += block.thinking.length;
+        } else if (block.type === "toolCall") {
+          chars += block.name.length + JSON.stringify(block.arguments).length;
+        }
+      }
+      return Math.ceil(chars / 4);
+    case "bashExecution":
+      return Math.ceil((message.command.length + message.output.length) / 4);
+    case "branchSummary":
+    case "compactionSummary":
+      return Math.ceil(message.summary.length / 4);
+    default:
+      return 0;
+  }
 }
 
 export function isToolCallEventType(value) {
@@ -35174,11 +35223,12 @@ mod tests {
             10_729,
             "7bcbb6042260ce33b7be96e3fd4dc8c4a752898c4af9fda74483d29d73442ff9",
         ),
-        // Re-pinned with native tool factory execution + bash spawnHook support.
+        // Role-aware paging estimates count content without serializing image
+        // encodings, signatures or tool-result details (#297).
         (
             "@mariozechner/pi-coding-agent",
-            37_320,
-            "0627b1ba8c0524d328250b2bb93a3681e92f9c60d9f41cb2e7f2e18faf34d7fd",
+            38_955,
+            "a23118048880902d02abd209101b0803573b32381ac8d42b839e7d8cec95ebf8",
         ),
         (
             "@mariozechner/pi-tui",
@@ -36516,6 +36566,99 @@ mod tests {
             assert_eq!(probe["captures"][0], json!("Base prompt."));
             // After an amendment, a cached payload must NOT clobber it.
             assert_eq!(probe["captures"][1], json!("Base prompt. [amended]"));
+        });
+    }
+
+    #[test]
+    fn context_paging_counts_content_without_image_encodings_or_message_metadata() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+                    globalThis.tokenEstimateProbe = { done: false };
+                    (async () => {
+                        const mod = await import("@earendil-works/pi-coding-agent");
+                        const legacy = await import("@mariozechner/pi-coding-agent");
+                        const large = "encoded".repeat(40000);
+                        const assistant = Object.freeze({
+                            role: "assistant",
+                            content: [
+                                { type: "text", text: "abcd", textSignature: large },
+                                { type: "thinking", thinking: "12345678", thinkingSignature: large },
+                                { type: "toolCall", id: large, name: "read", arguments: { q: "x" } },
+                                { type: "redactedThinking", data: large },
+                            ],
+                            usage: { input: 1000000, output: 1000000, totalTokens: 2000000 },
+                            stopReason: "toolUse",
+                            timestamp: 123,
+                        });
+                        const metadata = {
+                            role: "toolResult", content: [{ type: "text", text: "read" }],
+                            get details() { throw new Error("details are outside the model context"); },
+                            toJSON() { throw new Error("whole-message serialization is not token counting"); },
+                        };
+                        const messages = [
+                            { role: "user", content: "" },
+                            { role: "user", content: "abcde" },
+                            { role: "user", content: "😀😀😀" },
+                            { role: "assistant", content: [] },
+                            assistant,
+                            { role: "custom", content: [{ type: "text", text: "abcd" }], details: large },
+                            metadata,
+                            { role: "bashExecution", command: "ls", output: "file", truncated: true },
+                            { role: "branchSummary", summary: "12345", fromId: large },
+                            { role: "compactionSummary", summary: "12345", tokensBefore: 1000000 },
+                            { role: "system", content: "abcd",
+                              sections: { identity: "efgh", rules: "ijkl", empty: "" },
+                              toolsAdded: [{ name: "t" }], toolsRemoved: [large] },
+                            { role: "unknown", content: large },
+                        ];
+                        globalThis.tokenEstimateProbe.counts = messages.map(mod.estimateTokens);
+                        globalThis.tokenEstimateProbe.imageCosts = ["user", "custom", "toolResult"]
+                            .flatMap(role => ["", "data", large].map(data => mod.estimateTokens({
+                                role, content: [
+                                    { type: "text", text: "abcd" },
+                                    { type: "image", mimeType: "image/png", data },
+                                ],
+                            })));
+                        globalThis.tokenEstimateProbe.textCosts = [0, 1, 4, 5, 8, 9]
+                            .map(length => mod.estimateTokens({ role: "user", content: "x".repeat(length) }));
+                        globalThis.tokenEstimateProbe.emptyEntryCosts = [
+                            ...["system", "user", "assistant", "toolResult"].map(role => ({
+                                type: "message", message: { role, content: null },
+                            })),
+                            { type: "custom_message", customType: "note", display: false },
+                        ].flatMap(mod.sessionEntryToContextMessages).map(mod.estimateTokens);
+                        globalThis.tokenEstimateProbe.exports = [
+                            mod.default.estimateTokens(assistant),
+                            legacy.estimateTokens(assistant),
+                            legacy.default.estimateTokens(metadata),
+                        ];
+                    })().catch(error => { globalThis.tokenEstimateProbe.error = String(error); })
+                        .finally(() => { globalThis.tokenEstimateProbe.done = true; });
+                    "#,
+                )
+                .await
+                .expect("schedule paging token estimates");
+            drain_until_idle(&runtime, &clock).await;
+            let probe = get_global_json(&runtime, "tokenEstimateProbe").await;
+            assert_eq!(probe["done"], json!(true), "{probe}");
+            assert_eq!(probe["error"], serde_json::Value::Null, "{probe}");
+            // Role-aware costs use UTF-16 text length and 1,200 tokens per image.
+            // The assistant costs 4 text + 8 thinking + 4 tool-name + 9 argument
+            // characters. Its identifiers, signatures and usage have no weight.
+            assert_eq!(
+                probe["counts"],
+                json!([0, 2, 2, 0, 7, 1, 1, 2, 2, 2, 7, 0])
+            );
+            assert_eq!(probe["imageCosts"], json!(vec![1201; 9]));
+            assert_eq!(probe["textCosts"], json!([0, 1, 1, 2, 2, 3]));
+            assert_eq!(probe["emptyEntryCosts"], json!([0, 0, 0, 0, 0]));
+            assert_eq!(probe["exports"], json!([7, 7, 1]));
         });
     }
 

@@ -12,6 +12,143 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+async fn observed_history(manager: &ExtensionManager) -> Value {
+    let response = manager
+        .execute_command("paging-history-observed", "", 5000)
+        .await
+        .unwrap();
+    serde_json::from_str(response["display"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn context_paging_lifecycle_observes_appends_and_selected_branch() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = pi::extensions::safe_canonicalize(temp.path());
+    let entry = cwd.join("history.ts");
+    std::fs::write(
+        &entry,
+        r#"export default function (pi) {
+            let observed;
+            for (const event of ["session_start", "turn_end", "session_tree",
+                                  "session_switch", "session_fork", "message_update"]) {
+                pi.on(event, (event, ctx) => {
+                    observed = {
+                        event: event.type,
+                        branch: ctx.sessionManager.getBranch().map(entry => entry.id),
+                        messages: ctx.sessionManager.buildSessionProjection().messages.map(message => message.content),
+                        leaf: ctx.sessionManager.getLeafEntry()?.id ?? null,
+                    };
+                });
+            }
+            pi.registerCommand("paging-history-observed", {
+                handler: async () => ({ display: JSON.stringify(observed) }),
+            });
+        }"#,
+    )
+    .unwrap();
+    let spec = JsExtensionLoadSpec::from_entry_path(&entry).unwrap();
+    let mut session = Session::create();
+    let root = session.append_message(SessionMessage::User {
+        content: UserContent::Text("root".into()),
+        timestamp: Some(1),
+    });
+    let left = session.append_message(SessionMessage::User {
+        content: UserContent::Text("left".into()),
+        timestamp: Some(2),
+    });
+    assert!(session.navigate_to(&root));
+    let right = session.append_message(SessionMessage::User {
+        content: UserContent::Text("right".into()),
+        timestamp: Some(3),
+    });
+    let store = Arc::new(asupersync::sync::Mutex::new(session));
+    let manager = ExtensionManager::new();
+    manager.set_session(Arc::new(SessionHandle(Arc::clone(&store))));
+    manager.set_cwd(cwd.display().to_string());
+    let config = PiJsRuntimeConfig {
+        cwd: cwd.display().to_string(),
+        disk_cache_dir: None,
+        ..Default::default()
+    };
+    let tools = Arc::new(ToolRegistry::new(&[], &cwd, None));
+    common::run_async(async move {
+        let runtime = JsExtensionRuntimeHandle::start(config, tools, manager.clone())
+            .await
+            .unwrap();
+        manager.set_js_runtime(runtime);
+        manager.load_js_extensions(vec![spec]).await.unwrap();
+        manager
+            .dispatch_event(ExtensionEventName::SessionStart, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed_history(&manager).await,
+            json!({"event":"session_start", "branch":[root, right],
+                   "messages":["root", "right"], "leaf":right}),
+        );
+
+        // Ordinary native appends never touch the extension registry. A
+        // completed-turn hook must still see the new persistent entry.
+        let latest = store
+            .try_lock()
+            .unwrap()
+            .append_message(SessionMessage::User {
+                content: UserContent::Text("latest".into()),
+                timestamp: Some(4),
+            });
+        manager
+            .dispatch_event(ExtensionEventName::TurnEnd, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed_history(&manager).await,
+            json!({"event":"turn_end", "branch":[root, right, latest],
+                   "messages":["root", "right", "latest"], "leaf":latest}),
+        );
+
+        // The selected leaf is on an older sibling. Paging uses this event
+        // to classify saved incomplete exchanges before the next request.
+        assert!(store.try_lock().unwrap().navigate_to(&left));
+        for event in [
+            ExtensionEventName::SessionTree,
+            ExtensionEventName::MessageUpdate,
+        ] {
+            manager.dispatch_event(event, None).await.unwrap();
+            assert_eq!(
+                observed_history(&manager).await,
+                json!({"event":event.as_str(), "branch":[root, left],
+                       "messages":["root", "left"], "leaf":left}),
+            );
+        }
+
+        // Root navigation keeps the saved tree but has no active branch or
+        // leaf. The last appended sibling must not appear as the leaf.
+        store.try_lock().unwrap().reset_leaf();
+        manager
+            .dispatch_event(ExtensionEventName::SessionSwitch, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed_history(&manager).await,
+            json!({"event":"session_switch", "branch":[], "messages":[], "leaf":null}),
+        );
+
+        // The batched lifecycle route shares the same freshness rule, while
+        // ordinary streaming updates can reuse its cached boundary snapshot.
+        assert!(store.try_lock().unwrap().navigate_to(&right));
+        manager
+            .dispatch_event_batch(vec![(ExtensionEventName::SessionFork, None)])
+            .await
+            .unwrap();
+        assert_eq!(
+            observed_history(&manager).await,
+            json!({"event":"session_fork", "branch":[root, right],
+                   "messages":["root", "right"], "leaf":right}),
+        );
+        assert!(manager.shutdown(Duration::from_secs(5)).await);
+    });
+}
+
 #[test]
 fn context_paging_awaits_settings_before_later_hooks_and_commands() {
     let temp = tempfile::tempdir().unwrap();

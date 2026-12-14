@@ -5436,18 +5436,18 @@ impl ExtensionManager {
             let state = session.get_state().await;
             let entries = session.get_entries().await;
             let branch = session.get_branch().await;
-            let leaf_entry = entries.last().cloned().unwrap_or(Value::Null);
+            let leaf_entry = branch.last().cloned().unwrap_or(Value::Null);
             ctx.insert("sessionState".into(), state);
             ctx.insert("sessionEntries".into(), Value::Array(entries));
             ctx.insert("sessionBranch".into(), Value::Array(branch));
             ctx.insert("sessionLeafEntry".into(), leaf_entry);
         }
 
-        // ctx.model parity with upstream pi-mono's ExtensionContext (gh #167):
-        // prefer the session's serialized model entry (the interactive bridge
-        // supplies the full upstream `Model` shape — id/provider/api/name/
-        // baseUrl/reasoning/contextWindow/maxTokens), falling back to the
-        // manager's current provider/model pair when no session is attached.
+        // Session headers normally carry only the provider and model ID.
+        // Resolve that identity against the public catalog so paging can use
+        // the API, context window and output limit before its first request.
+        // A richer session adapter may supply effective per-session overrides;
+        // retain those fields instead of replacing the whole model object.
         let mut model = ctx
             .get("sessionState")
             .and_then(|state| state.get("model"))
@@ -5460,6 +5460,20 @@ impl ExtensionManager {
                 "provider": provider,
                 "id": model_id,
             }));
+        }
+        if let Some(Value::Object(selected)) = model.as_mut()
+            && let (Some(provider), Some(model_id)) = (
+                selected.get("provider").and_then(Value::as_str),
+                selected.get("id").and_then(Value::as_str),
+            )
+            && let Some(Value::Object(catalog_entry)) = extension_models.iter().find(|entry| {
+                entry.get("provider").and_then(Value::as_str) == Some(provider)
+                    && entry.get("id").and_then(Value::as_str) == Some(model_id)
+            })
+        {
+            for (key, value) in catalog_entry {
+                selected.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
         if let Some(model) = model {
             ctx.insert("model".into(), model);
@@ -5554,6 +5568,26 @@ impl ExtensionManager {
         Ok(payload)
     }
 
+    const fn event_refreshes_session_context(event: ExtensionEventName) -> bool {
+        matches!(
+            event,
+            ExtensionEventName::Context
+                | ExtensionEventName::TurnStart
+                | ExtensionEventName::TurnEnd
+                | ExtensionEventName::SessionStart
+                | ExtensionEventName::SessionBeforeSwitch
+                | ExtensionEventName::SessionSwitch
+                | ExtensionEventName::SessionBeforeFork
+                | ExtensionEventName::SessionFork
+                | ExtensionEventName::SessionBeforeCompact
+                | ExtensionEventName::SessionCompact
+                | ExtensionEventName::SessionBeforeTree
+                | ExtensionEventName::SessionTree
+                | ExtensionEventName::SessionShutdown
+                | ExtensionEventName::ModelSelect
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn dispatch_event_value(
         &self,
@@ -5616,14 +5650,21 @@ impl ExtensionManager {
                 "Extension event dispatch start"
             );
 
-            // The registry generation does not track transcript appends.
-            // Paging must see the active branch as of this provider request.
+            // Native transcript appends and branch navigation do not change
+            // the registry generation. Refresh at lifecycle boundaries so
+            // paging can classify restored exchanges and observe completed
+            // turns. Streaming updates reuse the latest boundary snapshot.
+            if Self::event_refreshes_session_context(event) {
+                self.invalidate_ctx_cache();
+            }
             let ctx_payload = if event == ExtensionEventName::Context {
                 if let Some(actions) = self.host_actions() {
                     actions.refresh_model_catalog()?;
                 }
                 let snapshot = self.read_snapshot();
                 let mut payload = Self::build_ctx_payload(&snapshot).await;
+                // Keep request-specific schemas and usage out of the cache.
+                // Mutate before sharing, without cloning the session history.
                 if let Some(request) = request {
                     payload["requestTools"] = Value::Array(request.tools);
                     payload["requestSystemPrompt"] = Value::String(request.system_prompt);
@@ -6053,9 +6094,11 @@ impl ExtensionManager {
         // Filter to events with hooks using snapshot (no mutex) for hook check.
         let snap = self.read_snapshot();
         let mut filtered = Vec::with_capacity(events.len());
+        let mut refresh_session_context = false;
         for (event, data) in &events {
             let event_name = event.to_string();
             if snap.hook_bitmap.contains(&event_name) {
+                refresh_session_context |= Self::event_refreshes_session_context(*event);
                 let event_payload = match data {
                     None => json!({ "type": event_name }),
                     Some(Value::Object(map)) => {
@@ -6086,6 +6129,9 @@ impl ExtensionManager {
             return Ok(());
         }
 
+        if refresh_session_context {
+            self.invalidate_ctx_cache();
+        }
         let ctx_payload = self.get_or_build_ctx_payload().await?;
 
         if let Some(runtime) = runtime {
@@ -6630,6 +6676,76 @@ mod session_event_veto_tests {
 #[cfg(test)]
 mod provider_catalog_tests {
     use super::*;
+
+    #[test]
+    fn context_model_resolves_public_limits_for_session_and_manager_identities() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async {
+            let first = json!({
+                "provider": "first", "id": "shared", "api": "openai-completions",
+                "contextWindow": 32_768, "maxTokens": 4_096,
+            });
+            let second = json!({
+                "provider": "second", "id": "shared", "api": "anthropic-messages",
+                "contextWindow": 200_000, "maxTokens": 16_384,
+                "reasoning": true, "input": ["text", "image"],
+            });
+            let manager = ExtensionManager::new();
+            manager.set_extension_models(vec![first.clone(), second.clone()]);
+            manager.set_current_model(Some("first".into()), Some("shared".into()));
+            let fallback = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(fallback["model"], first);
+
+            // A restored branch is authoritative even if the manager still
+            // holds the old selection. Matching the ID alone picks the wrong
+            // provider's context window and API.
+            let mut session = crate::session::Session::create();
+            session.append_model_change("second".into(), "shared".into());
+            manager.set_session(Arc::new(crate::session::SessionHandle(Arc::new(
+                asupersync::sync::Mutex::new(session),
+            ))));
+            let restored = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(restored["model"], second);
+            assert_eq!(
+                restored["sessionState"]["model"],
+                json!({"provider": "second", "id": "shared"}),
+                "model enrichment must not rewrite persisted session identity",
+            );
+
+            // Model configuration changes must invalidate the cached limits.
+            let mut updated = second;
+            updated["contextWindow"] = json!(300_000);
+            manager.set_extension_models(vec![first, updated.clone()]);
+            let refreshed = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(refreshed["model"], updated);
+            assert_eq!(restored["model"]["contextWindow"], json!(200_000));
+        });
+    }
+
+    #[test]
+    fn unknown_context_model_does_not_borrow_another_providers_limits() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async {
+            let manager = ExtensionManager::new();
+            manager.set_extension_models(vec![json!({
+                "provider": "registered", "id": "shared",
+                "contextWindow": 200_000, "maxTokens": 16_384,
+            })]);
+            manager.set_current_model(Some("local".into()), Some("shared".into()));
+            let payload = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(
+                payload["model"],
+                json!({"provider": "local", "id": "shared"}),
+            );
+            manager.set_current_model(None, None);
+            let payload = manager.get_or_build_ctx_payload().await.unwrap();
+            assert!(payload.get("model").is_none());
+        });
+    }
 
     #[test]
     fn delayed_snapshot_cannot_overwrite_a_newer_provider_catalog() {

@@ -3420,6 +3420,26 @@ impl AgentSessionHandle {
         })
     }
 
+    /// Revoke each session-owned runtime's admission before any shutdown await.
+    /// Retained MCP handles must not keep issuing while persistence or another
+    /// resource family is still stopping. The awaited phase confirms cleanup.
+    fn begin_runtime_shutdown(
+        &self,
+        owner_session_id: &str,
+    ) -> (
+        Result<crate::jobs::JobScopeShutdown>,
+        Result<crate::hub::ServiceShutdown>,
+    ) {
+        let jobs = self.session.agent.job_session_scope().begin_shutdown();
+        let services = crate::hub::begin_registry_shutdown(
+            &self.session.agent.service_owner(owner_session_id),
+        );
+        if let Some(manager) = self.mcp_manager() {
+            manager.begin_shutdown();
+        }
+        (jobs, services)
+    }
+
     async fn shutdown_runtime_resources(
         self,
         job_shutdown: Result<crate::jobs::JobScopeShutdown>,
@@ -3549,10 +3569,7 @@ impl AgentSessionHandle {
         session_actions.advance_generation();
         drop(session);
         drop(session_action_permit);
-        let job_shutdown = self.session.agent.job_session_scope().begin_shutdown();
-        let service_shutdown = crate::hub::begin_registry_shutdown(
-            &self.session.agent.service_owner(&owner_session_id),
-        );
+        let (job_shutdown, service_shutdown) = self.begin_runtime_shutdown(&owner_session_id);
         self.shutdown_runtime_resources(
             job_shutdown,
             service_shutdown,
@@ -3569,9 +3586,7 @@ impl AgentSessionHandle {
         // Retire this candidate's live registry without resolving the saved
         // owner. A same-ID active handle retains its independent resources,
         // even when the discarded candidate's store cannot be locked.
-        let job_shutdown = self.session.agent.job_session_scope().begin_shutdown();
-        let service_shutdown =
-            crate::hub::begin_registry_shutdown(&self.session.agent.service_owner(""));
+        let (job_shutdown, service_shutdown) = self.begin_runtime_shutdown("");
         self.shutdown_runtime_resources(
             job_shutdown,
             service_shutdown,
@@ -3586,11 +3601,9 @@ impl AgentSessionHandle {
     /// Final driver exit uses this exhaustive seam: persistence or ownership
     /// failures are reported, but they never skip later independent cleanup.
     pub async fn shutdown_owned_resources(self) -> SessionResourceShutdown {
-        // Registry ownership needs no durable-ID lookup. Publish both fences
+        // Registry ownership needs no durable-ID lookup. Publish all fences
         // before the first lock/save await so cancellation cannot skip cleanup.
-        let job_shutdown = self.session.agent.job_session_scope().begin_shutdown();
-        let service_shutdown =
-            crate::hub::begin_registry_shutdown(&self.session.agent.service_owner(""));
+        let (job_shutdown, service_shutdown) = self.begin_runtime_shutdown("");
         let mut report = SessionResourceShutdown::default();
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         match asupersync::sync::OwnedMutexGuard::lock(Arc::clone(&self.session.session), cx.cx())
@@ -13116,6 +13129,91 @@ done
                 peer.shutdown_all().await;
             });
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_native_shutdown_seals_mcp_before_waiting_for_persistence() {
+        let directory = tempdir().expect("tempdir");
+        let owned_dir = directory.path().join("owned");
+        let manager = sdk_stdio_mcp_manager(&owned_dir);
+        let peer = sdk_stdio_mcp_manager(&directory.path().join("peer"));
+        let mut handle = saving_handle(directory.path());
+        handle.session_mut().set_mcp_manager(Arc::clone(&manager));
+        let store = handle.session_store();
+        let mut transport = SessionTransport::InProcess(Box::new(handle));
+
+        run_async(async {
+            manager.trust("sdk-peer").await.expect("start owned server");
+            peer.trust("sdk-peer").await.expect("start independent peer");
+            // Merely constructing an unpolled future must not retire anything.
+            drop(transport.shutdown());
+            manager
+                .call_tool("sdk-peer", "probe", serde_json::json!({}))
+                .await
+                .expect("unpolled shutdown owns no cleanup");
+            let raw_pid: i32 = std::fs::read_to_string(owned_dir.join("sdk-mcp.pid"))
+                .expect("live server identity")
+                .trim()
+                .parse()
+                .expect("server pid");
+            let pid = rustix::process::Pid::from_raw(raw_pid).expect("positive pid");
+            assert!(rustix::process::test_kill_process(pid).is_ok());
+
+            let held_store = store.try_lock().expect("hold persistence admission");
+            let mut shutdown = Box::pin(transport.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            drop(shutdown);
+            let error = manager
+                .call_tool("sdk-peer", "probe", serde_json::json!({}))
+                .await
+                .expect_err("shutdown revokes retained MCP callers before its first await");
+            assert!(error.to_string().contains("MCP_MANAGER_SHUTDOWN"), "{error}");
+            assert!(transport.as_in_process_mut().is_none());
+            let error = transport
+                .shutdown()
+                .await
+                .expect_err("abandoned cleanup has no successful receipt");
+            assert!(error.to_string().contains("interrupted"), "{error}");
+
+            // A flag alone would reject calls while leaving the server alive.
+            // Observe process termination before invoking the awaited cleanup.
+            let system_pid =
+                sysinfo::Pid::from_u32(u32::try_from(raw_pid).expect("positive process id"));
+            let mut processes = sysinfo::System::new().expect("process inspection");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let owner = crate::agent_cx::AgentCx::for_request();
+            loop {
+                processes.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[system_pid]), true);
+                if processes.process(system_pid).is_none_or(|process| {
+                    matches!(
+                        process.status(),
+                        sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+                    )
+                }) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "MCP process survived a dropped shutdown while the store was held"
+                );
+                owner.time().sleep(Duration::from_millis(10)).await;
+            }
+
+            // Repeated admission closure retains the generation for final
+            // close/reaping instead of losing it in a detached collection.
+            manager.begin_shutdown();
+            assert_eq!(manager.shutdown_all().await, vec!["sdk-peer"]);
+            assert!(rustix::process::test_kill_process(pid).is_err());
+            assert!(manager.shutdown_all().await.is_empty());
+            let result = peer
+                .call_tool("sdk-peer", "probe", serde_json::json!({}))
+                .await
+                .expect("independent MCP owner survives cancellation");
+            assert_eq!(result["content"][0]["text"], "still running");
+            peer.shutdown_all().await;
+            drop(held_store);
+        });
     }
 
     #[test]

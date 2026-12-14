@@ -561,11 +561,12 @@ impl OpenAIProvider {
         } else {
             Some(context.tools.iter().map(convert_tool_to_openai).collect())
         };
-        // DeepSeek requires prior reasoning_content to be replayed on requests
-        // that admit tools. Keep this independent of the current thinking-level
-        // override: disabling thinking now must not erase reasoning from history.
-        let replay_reasoning =
-            tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek);
+        // Morse carries reasoning_content through tool-result continuations,
+        // even when the next request disables thinking or offers no more tools.
+        // DeepSeek requires the field on requests that admit tools. The replay
+        // helper accepts only unsigned history from this provider, API and model.
+        let replay_reasoning = canonical_provider_id(&self.provider) == Some("morse")
+            || (tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek));
         let messages = self.build_messages_with_role(context, system_role, replay_reasoning);
 
         // Determine which max-tokens field to populate based on compat config.
@@ -607,7 +608,8 @@ impl OpenAIProvider {
         // when the first-class `max` level was added; gh #139). A catalog
         // `thinkingLevelMap` overrides the emitted `reasoning_effort` value for
         // enabled levels (gh #117/#165), matching the anthropic-messages and
-        // openai-responses transports; `off` never emits an effort.
+        // openai-responses transports. Morse needs an explicit "none" for Off:
+        // omitting the field selects the model's default, which can be thinking.
         let level = options.thinking_level.unwrap_or_default();
         let mapped_effort = self
             .compat
@@ -639,7 +641,9 @@ impl OpenAIProvider {
             Some(ReasoningStyle::OpenRouter) => (None, None, self.openrouter_reasoning(level)),
             Some(ReasoningStyle::OpenAI) => {
                 let effort = mapped_effort.and_then(Option::as_deref).or(match level {
-                    ThinkingLevel::Off => None,
+                    ThinkingLevel::Off => {
+                        (canonical_provider_id(&self.provider) == Some("morse")).then_some("none")
+                    }
                     ThinkingLevel::Minimal => Some("minimal"),
                     ThinkingLevel::Low => Some("low"),
                     ThinkingLevel::Medium => Some("medium"),
@@ -830,7 +834,7 @@ impl OpenAIProvider {
             let mut converted =
                 convert_message_to_openai(message, &mut tool_images, self.audio_input);
             if replay_reasoning && let Message::Assistant(assistant) = message {
-                converted.reasoning_content = Some(deepseek_replay_reasoning(
+                converted.reasoning_content = Some(replay_reasoning_content(
                     assistant,
                     &self.provider,
                     &self.model,
@@ -2445,7 +2449,7 @@ struct OpenAIMessage<'a> {
     tool_calls: Option<Vec<OpenAIToolCallRef<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
-    /// Native DeepSeek reasoning replay; omitted for other dialects and roles.
+    /// Native DeepSeek/Morse reasoning replay; omitted for other providers and roles.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<Cow<'a, str>>,
     /// Opaque OpenRouter continuation, fenced by transport, provider, and model.
@@ -2740,10 +2744,10 @@ struct OpenAIChunkError {
 // Conversion Functions
 // ============================================================================
 
-/// Reconstruct the exact native DeepSeek reasoning text from already-screened
+/// Reconstruct the exact native reasoning text from already-screened
 /// same-provider history. Signed or foreign reasoning is never downgraded into
-/// DeepSeek's unsigned replay field.
-fn deepseek_replay_reasoning<'a>(
+/// an unsigned replay field.
+fn replay_reasoning_content<'a>(
     assistant: &'a AssistantMessage,
     provider: &str,
     model: &str,
@@ -4408,32 +4412,171 @@ mod tests {
     }
 
     #[test]
-    fn non_deepseek_transport_never_adds_reasoning_content() {
-        let provider = OpenAIProvider::new("gpt-test").with_reasoning(true);
-        let context = Context {
-            system_prompt: None,
-            messages: vec![Message::assistant(AssistantMessage {
-                api: "openai-completions".to_string(),
-                provider: "openai".to_string(),
-                model: "gpt-test".to_string(),
-                content: vec![ContentBlock::Thinking(ThinkingContent {
-                    thinking: "local display thought".to_string(),
+    fn morse_tool_result_continuations_replay_reasoning_with_or_without_tools() {
+        let model = "moonshotai/kimi-k3.1-pro";
+        let provider = OpenAIProvider::new(model)
+            .with_provider_name("morse")
+            .with_reasoning(true);
+        let mut content = ["", " first\n", "", "日本語🙂 last ", ""]
+            .into_iter()
+            .map(|thinking| {
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: thinking.to_string(),
                     thinking_signature: None,
-                })],
+                })
+            })
+            .collect::<Vec<_>>();
+        content.extend([
+            ContentBlock::Text(TextContent::new("checking")),
+            ContentBlock::ToolCall(ToolCall {
+                id: "call-read".to_string(),
+                name: "read".to_string(),
+                arguments: json!({"path":"README.md"}),
+                thought_signature: None,
+            }),
+        ]);
+        let messages = vec![
+            Message::User(crate::model::UserMessage {
+                content: UserContent::Text("Read the project instructions".to_string()),
+                timestamp: 0,
+            }),
+            Message::assistant(AssistantMessage {
+                api: "openai-completions".to_string(),
+                provider: "morse".to_string(),
+                model: model.to_string(),
+                content,
+                stop_reason: StopReason::ToolUse,
                 ..AssistantMessage::default()
-            })]
-            .into(),
-            tools: vec![ToolDef {
+            }),
+            tool_result_message(
+                "call-read",
+                vec![ContentBlock::Text(TextContent::new("read result"))],
+            ),
+        ];
+        for tools in [
+            Vec::new(),
+            vec![ToolDef {
                 name: "read".to_string(),
                 description: "Read".to_string(),
                 parameters: json!({"type":"object"}),
-            }]
-            .into(),
-        };
-        let body =
-            serde_json::to_value(provider.build_request(&context, &StreamOptions::default()))
-                .unwrap();
-        assert!(body["messages"][0].get("reasoning_content").is_none());
+            }],
+        ] {
+            let context = Context {
+                system_prompt: None,
+                messages: messages.clone().into(),
+                tools: tools.into(),
+            };
+            for level in [ThinkingLevel::Off, ThinkingLevel::High] {
+                let body = provider
+                    .build_request_json(
+                        &context,
+                        &StreamOptions {
+                            thinking_level: Some(level),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("Morse continuation");
+                assert_eq!(
+                    body["messages"][1]["reasoning_content"],
+                    " first\n日本語🙂 last "
+                );
+                assert_eq!(body["messages"][1]["content"], "checking");
+                assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call-read");
+                assert_eq!(body["messages"][2]["tool_call_id"], "call-read");
+                assert_eq!(body["messages"][2]["content"], "read result");
+                assert!(body["messages"][0].get("reasoning_content").is_none());
+                assert!(body["messages"][2].get("reasoning_content").is_none());
+                assert!(body.get("thinking").is_none());
+                assert_eq!(
+                    body["reasoning_effort"],
+                    if level == ThinkingLevel::Off {
+                        "none"
+                    } else {
+                        "high"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn morse_replay_never_exports_foreign_or_signed_reasoning() {
+        let model = "moonshotai/kimi-k3.1-pro";
+        // History replay is independent of whether this request can set effort.
+        let provider = OpenAIProvider::new(model)
+            .with_provider_name("morse")
+            .with_reasoning(true)
+            .with_compat(Some(CompatConfig {
+                supports_reasoning_effort: Some(false),
+                ..Default::default()
+            }));
+        for (api, source_provider, source_model, signature, expected) in [
+            ("openai-completions", "morse", model, None, "native-reasoning"),
+            ("openai-responses", "morse", model, None, ""),
+            ("openai-completions", "other-provider", model, None, ""),
+            ("openai-completions", "morse", "other-model", None, ""),
+            ("openai-completions", "morse", model, Some("opaque"), ""),
+        ] {
+            let context = Context {
+                system_prompt: None,
+                messages: vec![Message::assistant(AssistantMessage {
+                    api: api.to_string(),
+                    provider: source_provider.to_string(),
+                    model: source_model.to_string(),
+                    content: vec![ContentBlock::Thinking(ThinkingContent {
+                        thinking: "native-reasoning".to_string(),
+                        thinking_signature: signature.map(str::to_string),
+                    })],
+                    ..AssistantMessage::default()
+                })]
+                .into(),
+                tools: Vec::new().into(),
+            };
+            let body = provider
+                .build_request_json(&context, &StreamOptions::default())
+                .expect("Morse history request");
+            assert_eq!(body["messages"][0]["reasoning_content"], expected);
+            assert!(body.get("reasoning_effort").is_none());
+            if expected.is_empty() {
+                assert!(!body.to_string().contains("native-reasoning"));
+            }
+            assert!(!body.to_string().contains("opaque"));
+        }
+    }
+
+    #[test]
+    fn unrelated_transports_never_add_unsigned_reasoning_content() {
+        // The Morse hostname alone does not opt a custom transport into replay.
+        for name in ["openai", "custom", "openrouter"] {
+            let provider = OpenAIProvider::new("gpt-test")
+                .with_provider_name(name)
+                .with_base_url("https://inference.trymorse.ai/v1")
+                .with_reasoning(true);
+            let context = Context {
+                system_prompt: None,
+                messages: vec![Message::assistant(AssistantMessage {
+                    api: "openai-completions".to_string(),
+                    provider: name.to_string(),
+                    model: "gpt-test".to_string(),
+                    content: vec![ContentBlock::Thinking(ThinkingContent {
+                        thinking: "local display thought".to_string(),
+                        thinking_signature: None,
+                    })],
+                    ..AssistantMessage::default()
+                })]
+                .into(),
+                tools: vec![ToolDef {
+                    name: "read".to_string(),
+                    description: "Read".to_string(),
+                    parameters: json!({"type":"object"}),
+                }]
+                .into(),
+            };
+            let body = provider
+                .build_request_json(&context, &StreamOptions::default())
+                .expect("unrelated provider request");
+            assert!(body["messages"][0].get("reasoning_content").is_none());
+        }
     }
 
     #[test]
@@ -4519,10 +4662,12 @@ mod tests {
             .with_base_url("https://inference.trymorse.ai/v1")
             .with_reasoning(true);
         for (level, expected_effort) in [
-            (ThinkingLevel::Off, None),
+            (ThinkingLevel::Off, Some("none")),
             (ThinkingLevel::Minimal, Some("minimal")),
             (ThinkingLevel::Low, Some("low")),
+            (ThinkingLevel::Medium, Some("medium")),
             (ThinkingLevel::High, Some("high")),
+            (ThinkingLevel::XHigh, Some("xhigh")),
             (ThinkingLevel::Max, Some("max")),
         ] {
             let body = request(&morse, level);
@@ -4566,6 +4711,36 @@ mod tests {
                 .get("reasoning_effort")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn morse_off_effort_respects_explicit_compat_overrides() {
+        for (mapped, enabled, expected) in [
+            (None, None, None),
+            (Some("low"), None, Some("low")),
+            (Some("none"), None, Some("none")),
+            (Some("none"), Some(false), None),
+        ] {
+            let provider = OpenAIProvider::new("moonshotai/kimi-k3.1-pro")
+                .with_provider_name("morse")
+                .with_reasoning(true)
+                .with_compat(Some(CompatConfig {
+                    supports_reasoning_effort: enabled,
+                    thinking_level_map: Some(HashMap::from([(
+                        "off".to_string(),
+                        mapped.map(str::to_string),
+                    )])),
+                    ..Default::default()
+                }));
+            let body = openrouter_body(&provider, ThinkingLevel::Off);
+            assert_eq!(
+                body.get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                expected
+            );
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("reasoning").is_none());
+        }
     }
 
     #[test]

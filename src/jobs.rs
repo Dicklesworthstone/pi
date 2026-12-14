@@ -2031,11 +2031,15 @@ fn create_job_artifact(jobs_dir: &Path, id: &str) -> std::io::Result<(PathBuf, s
 
 struct BackgroundChild {
     child: Option<std::process::Child>,
+    termination_tree: Option<crate::tools::ProcessTreeCleanup>,
 }
 
 impl BackgroundChild {
     const fn new(child: std::process::Child) -> Self {
-        Self { child: Some(child) }
+        Self {
+            child: Some(child),
+            termination_tree: None,
+        }
     }
 
     fn id(&self) -> Option<u32> {
@@ -2048,35 +2052,61 @@ impl BackgroundChild {
             .map_or(Ok(None), std::process::Child::try_wait)
     }
 
+    fn terminate(&mut self) {
+        let pid = self.id();
+        if self.termination_tree.is_none() {
+            // Retain identities before TERM can orphan an escaped child. The
+            // guard remains armed even if the root exits during the grace.
+            self.termination_tree = Some(crate::tools::ProcessTreeCleanup::capture(pid));
+        }
+        crate::tools::terminate_process_group_tree(pid);
+    }
+
     fn kill_and_wait(&mut self) -> Option<i32> {
-        let mut child = self.child.take()?;
+        let child = self.child.as_mut()?;
         let pid = child.id();
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // An exited root may already have released its numeric PID.
+                // Retire only its owned process group/Job, never a fresh tree
+                // discovered through that potentially recycled identity.
+                crate::tools::terminate_reaped_child_discipline(pid);
+                self.disarm();
+                return status.code();
+            }
+            Ok(None) => {
+                // Snapshot the live tree before signalling its root. Killing
+                // the group first can reparent a setsid descendant before the
+                // tree walk finds it; on Windows it also discards the Job.
+                crate::tools::kill_process_group_tree(Some(pid));
+                let _ = child.kill();
+            }
+            Err(_) => {
+                // An ambiguous wait error does not prove this PID is live.
+                // The retained Windows Job still identifies owned children.
+                #[cfg(windows)]
+                crate::tools::terminate_reaped_child_discipline(pid);
+            }
+        }
+        // Keep the handle armed if waiting fails so a later cleanup attempt
+        // can still reap it rather than silently abandoning ownership.
+        let status = child.wait().ok()?;
         crate::tools::terminate_reaped_child_discipline(pid);
-        crate::tools::kill_process_group_tree(Some(pid));
-        let _ = child.kill();
-        let code = child.wait().ok().and_then(|status| status.code());
-        crate::tools::terminate_reaped_child_discipline(pid);
-        code
+        self.disarm();
+        status.code()
     }
 
     fn disarm(&mut self) {
+        // Retiring the captured tree precedes pipe draining and publication:
+        // a reaped root does not imply its TERM-ignoring children have exited.
+        drop(self.termination_tree.take());
         let _ = self.child.take();
     }
 }
 
 impl Drop for BackgroundChild {
     fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        let pid = child.id();
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            crate::tools::terminate_reaped_child_discipline(pid);
-            return;
-        }
-        crate::tools::kill_process_group_tree(Some(pid));
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = self.kill_and_wait();
     }
 }
 
@@ -3666,13 +3696,13 @@ fn monitor_job(
                 .is_some_and(|job| job.cancel_requested);
             if cancel_requested {
                 termination_status = Some(JobStatus::Killed);
-                crate::tools::terminate_process_group_tree(resources.child.id());
+                resources.child.terminate();
                 terminate_at = Some(now + TERMINATE_GRACE);
             } else if let Some(timeout) = timeout
                 && now.duration_since(started_at) >= timeout
             {
                 termination_status = Some(JobStatus::TimedOut);
-                crate::tools::terminate_process_group_tree(resources.child.id());
+                resources.child.terminate();
                 terminate_at = Some(now + TERMINATE_GRACE);
             }
         }
@@ -9880,6 +9910,161 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    fn assert_escaped_child_cleanup(root_ignores_term: bool, timeout: bool) {
+        struct CancelJobOnDrop(String);
+
+        impl Drop for CancelJobOnDrop {
+            fn drop(&mut self) {
+                let _ = cancel(TEST_SESSION_ID, &self.0);
+                let _ = wait(TEST_SESSION_ID, &self.0, Duration::from_secs(6));
+                let _ = take_completion_notices(TEST_SESSION_ID);
+            }
+        }
+
+        let _guard = process_test_guard();
+        let root = temp_root();
+        let parent_script = root.join("cancellation-parent.sh");
+        let child_script = root.join("cancellation-escaped-child.sh");
+        let descendant_pid_path = root.join("cancellation-descendant.pid");
+        std::fs::write(
+            &parent_script,
+            "#!/bin/sh\nif [ \"$3\" = ignore ]; then trap '' TERM; fi\nsetsid /bin/sh \"$1\" \"$2\" &\nwait\n",
+        )
+        .expect("parent fixture");
+        std::fs::write(
+            &child_script,
+            "#!/bin/sh\ntrap '' TERM\nprintf '%s' \"$$\" > \"$1\"\nprintf 'escaped-stdout-ready\\n'\nprintf 'escaped-stderr-ready\\n' >&2\nexec /bin/sleep 300\n",
+        )
+        .expect("escaped child fixture");
+        // exec replaces the jobs shell's EXIT/wait wrapper, so the default
+        // TERM case really reaps the root before its escaped child exits.
+        let command = format!(
+            "exec /bin/sh '{}' '{}' '{}' {}",
+            parent_script.display(),
+            child_script.display(),
+            descendant_pid_path.display(),
+            if root_ignores_term { "ignore" } else { "exit" },
+        );
+        let snapshot = spawn_background(
+            TEST_SESSION_ID,
+            &root,
+            Some("/bin/sh"),
+            None,
+            &command,
+            Some(if timeout { 10 } else { 120 }),
+            Some(&root),
+        )
+        .expect("spawn escaped child fixture");
+        // Arm cleanup before readiness can fail; the timeout leaves a margin
+        // beyond both bounded readiness waits below.
+        let _job_cleanup = CancelJobOnDrop(snapshot.id.clone());
+        wait_for_output(&snapshot.id, "escaped-stdout-ready", Duration::from_secs(2));
+        wait_for_output(&snapshot.id, "escaped-stderr-ready", Duration::from_secs(2));
+        let descendant_pid = std::fs::read_to_string(&descendant_pid_path)
+            .expect("escaped child pid")
+            .parse::<u32>()
+            .expect("numeric escaped child pid");
+        // This independent cleanup stays armed until after the assertions and
+        // retains birth/pidfd identity instead of a potentially reused PID.
+        let _descendant_cleanup = crate::tools::ProcessTreeCleanup::capture(Some(descendant_pid));
+        let root_pid = snapshot.pid.expect("live root pid");
+        let stat = std::fs::read_to_string(format!("/proc/{descendant_pid}/stat"))
+            .expect("live escaped child");
+        let fields: Vec<_> = stat
+            .rsplit_once(')')
+            .expect("process stat comm")
+            .1
+            .split_whitespace()
+            .collect();
+        assert_eq!(fields[1], root_pid.to_string(), "child must still be owned");
+        assert_eq!(
+            fields[2],
+            descendant_pid.to_string(),
+            "the child must have escaped the root's process group"
+        );
+
+        let settled = if timeout {
+            wait(TEST_SESSION_ID, &snapshot.id, Duration::from_secs(15)).expect("timeout settles")
+        } else {
+            cancel(TEST_SESSION_ID, &snapshot.id).expect("cancellation settles")
+        };
+        let _ = take_completion_notices(TEST_SESSION_ID);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let descendant_running = loop {
+            let running = match std::fs::read_to_string(format!("/proc/{descendant_pid}/stat")) {
+                Ok(stat) => {
+                    let state = stat
+                        .rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_whitespace().next())
+                        .expect("valid process state");
+                    !matches!(state, "Z" | "X")
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("inspect escaped child: {error}"),
+            };
+            if !running || Instant::now() >= deadline {
+                break running;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // A dead grandchild may remain as PID 1's zombie in a container. It
+        // cannot execute or retain pipes; our direct child must be reaped.
+        assert!(!descendant_running, "escaped TERM-ignoring child survived");
+        assert!(
+            !Path::new(&format!("/proc/{root_pid}")).exists(),
+            "the monitor must reap its root"
+        );
+        assert_eq!(settled.status, if timeout { "timedOut" } else { "killed" });
+        assert!(
+            settled.output_complete,
+            "both inherited output pipes must reach EOF before settlement"
+        );
+        assert_eq!(JOB_PUMP_THREADS_IN_FLIGHT.load(Ordering::Acquire), 0);
+        let artifact = std::fs::read_to_string(&settled.artifact_path).expect("job output");
+        assert!(artifact.contains("escaped-stdout-ready"));
+        assert!(artifact.contains("escaped-stderr-ready"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancel_reaps_escaped_child_after_root_exits_on_term() {
+        assert_escaped_child_cleanup(false, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancel_kills_escaped_child_when_root_ignores_term() {
+        assert_escaped_child_cleanup(true, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timeout_reaps_escaped_child_after_root_exits_on_term() {
+        assert_escaped_child_cleanup(false, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_child_cleanup_preserves_an_already_reaped_exit_status() {
+        let _guard = process_test_guard();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "exit 37"]);
+        crate::tools::isolate_command_process_group(&mut command);
+        let child = crate::tools::spawn_command_with_job_discipline(&mut command)
+            .expect("spawn completed child");
+        let mut child = BackgroundChild::new(child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.try_wait().expect("poll child").is_none() {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(child.kill_and_wait(), Some(37));
+        assert_eq!(child.id(), None);
+        assert_eq!(child.kill_and_wait(), None);
     }
 
     #[test]

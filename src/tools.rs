@@ -19173,6 +19173,464 @@ pub(crate) fn terminate_process_group_tree(pid: Option<u32>) {
     kill_process_tree_with(pid, sysinfo::Signal::Term, true);
 }
 
+/// Retain the processes observed before graceful termination. A root can exit
+/// on TERM while a descendant in another session ignores it and is reparented;
+/// that descendant can no longer be found by walking the root's numeric PID.
+/// Dropping this guard kills the retained identities and their current children.
+#[derive(Default)]
+pub(crate) struct ProcessTreeCleanup {
+    #[cfg(not(windows))]
+    processes: Vec<ObservedProcess>,
+}
+
+impl ProcessTreeCleanup {
+    pub(crate) fn capture(pid: Option<u32>) -> Self {
+        #[cfg(windows)]
+        {
+            // The retained Windows Job already contains descendants across
+            // reparenting and does not permit children to break away.
+            let _ = pid;
+            Self::default()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(pid) = pid else {
+                return Self::default();
+            };
+            let snapshot = linux_process_snapshot();
+            let pid = sysinfo::Pid::from_u32(pid);
+            let mut cleanup = Self::default();
+            if let Some(root) = snapshot.get(&pid) {
+                cleanup.capture_linux_subtrees(&snapshot, &[(pid, root.start_ticks)]);
+            }
+            cleanup
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let Some(pid) = pid else {
+                return Self::default();
+            };
+            let Ok(mut system) = sysinfo::System::new() else {
+                return Self::default();
+            };
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                sysinfo::ProcessRefreshKind::nothing(),
+            );
+            let children = process_children_map(&system);
+            let mut pids = Vec::new();
+            collect_process_tree(
+                sysinfo::Pid::from_u32(pid),
+                &children,
+                &mut pids,
+                &mut std::collections::HashSet::new(),
+            );
+            Self {
+                processes: pids
+                    .into_iter()
+                    .filter_map(|pid| system.process(pid).and_then(ObservedProcess::capture))
+                    .collect(),
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        #[cfg(windows)]
+        let _ = self;
+        #[cfg(target_os = "linux")]
+        {
+            if self.processes.is_empty() {
+                return;
+            }
+            let roots: Vec<_> = self
+                .processes
+                .iter()
+                .map(|process| (process.pid, process.start_ticks))
+                .collect();
+            // Retained survivors can fork during the grace period. A reused
+            // PID must never become a discovery root for unrelated children.
+            self.capture_linux_subtrees(&linux_process_snapshot(), &roots);
+            for process in self.processes.drain(..).rev() {
+                process.kill(None);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            if self.processes.is_empty() {
+                return;
+            }
+            let mut system = sysinfo::System::new().ok();
+            if let Some(system) = system.as_mut() {
+                system.refresh_processes_specifics(
+                    sysinfo::ProcessesToUpdate::All,
+                    true,
+                    sysinfo::ProcessRefreshKind::nothing(),
+                );
+                let children = process_children_map(system);
+                let mut pids = Vec::new();
+                let mut visited = std::collections::HashSet::new();
+                for process in &self.processes {
+                    if process.matches_current(system) {
+                        // An owned survivor may have forked during the TERM
+                        // grace period. Discover its children before KILL.
+                        collect_process_tree(process.pid, &children, &mut pids, &mut visited);
+                    }
+                }
+                let retained: std::collections::HashSet<_> = self
+                    .processes
+                    .iter()
+                    .map(|process| (process.pid, process.start_time))
+                    .collect();
+                self.processes.extend(
+                    pids.into_iter()
+                        .filter_map(|pid| system.process(pid).and_then(ObservedProcess::capture))
+                        .filter(|process| !retained.contains(&(process.pid, process.start_time))),
+                );
+            }
+            for process in self.processes.drain(..).rev() {
+                process.kill(system.as_ref());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_linux_subtrees(
+        &mut self,
+        snapshot: &HashMap<sysinfo::Pid, LinuxProcessObservation>,
+        roots: &[(sysinfo::Pid, u64)],
+    ) {
+        let mut children: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
+        for (pid, process) in snapshot {
+            children.entry(process.parent).or_default().push(*pid);
+        }
+        let mut retained: std::collections::HashSet<_> = self
+            .processes
+            .iter()
+            .map(|process| (process.pid, process.start_ticks))
+            .collect();
+        let mut visited = std::collections::HashSet::new();
+        for &(root, start_ticks) in roots {
+            if !snapshot
+                .get(&root)
+                .is_some_and(|process| process.start_ticks == start_ticks)
+            {
+                continue;
+            }
+            let mut pending = vec![(root, None)];
+            while let Some((pid, parent)) = pending.pop() {
+                if visited.contains(&pid) {
+                    continue;
+                }
+                if let Some((parent_pid, parent_ticks)) = parent
+                    && !linux_process_observation(parent_pid)
+                        .is_some_and(|process| process.start_ticks == parent_ticks)
+                {
+                    continue;
+                }
+                let Some(observation) = snapshot.get(&pid) else {
+                    continue;
+                };
+                let Some(process) = ObservedProcess::capture_linux(pid, *observation) else {
+                    // Do not descend through a process whose observed birth
+                    // or parent changed. Its recycled PID could otherwise
+                    // lend the old ancestry to an unrelated replacement.
+                    continue;
+                };
+                visited.insert(pid);
+                if retained.insert((pid, process.start_ticks)) {
+                    self.processes.push(process);
+                }
+                if let Some(children) = children.get(&pid) {
+                    pending.extend(
+                        children
+                            .iter()
+                            .map(|child| (*child, Some((pid, observation.start_ticks)))),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTreeCleanup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_children_map(system: &sysinfo::System) -> HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> {
+    let mut children: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
+    for (pid, process) in system.processes() {
+        if let Some(parent) = process.parent() {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
+    children
+}
+
+#[cfg(not(windows))]
+struct ObservedProcess {
+    pid: sysinfo::Pid,
+    #[cfg(not(target_os = "linux"))]
+    start_time: u64,
+    #[cfg(target_os = "linux")]
+    start_ticks: u64,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<rustix::fd::OwnedFd>,
+}
+
+#[cfg(not(windows))]
+impl ObservedProcess {
+    #[cfg(not(target_os = "linux"))]
+    fn capture(process: &sysinfo::Process) -> Option<Self> {
+        let pid = process.pid();
+        let start_time = process.start_time();
+        (start_time != 0).then_some(Self { pid, start_time })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_linux(pid: sysinfo::Pid, observation: LinuxProcessObservation) -> Option<Self> {
+        let matches = |current: LinuxProcessObservation| {
+            current.start_ticks == observation.start_ticks
+                && current.parent == observation.parent
+                && !matches!(current.state, b'Z' | b'X')
+        };
+        if !linux_process_observation(pid).is_some_and(matches) {
+            return None;
+        }
+        let raw_pid = rustix::process::Pid::from_raw(i32::try_from(pid.as_u32()).ok()?)?;
+        let pidfd = rustix::process::pidfd_open(raw_pid, rustix::process::PidfdFlags::empty()).ok();
+        // Validate against the birth observed together with ancestry, not a
+        // new birth read after discovery, on both sides of opening the pidfd.
+        if !linux_process_observation(pid).is_some_and(matches) {
+            return None;
+        }
+        Some(Self {
+            pid,
+            start_ticks: observation.start_ticks,
+            pidfd,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn matches_current(&self, system: &sysinfo::System) -> bool {
+        let Some(process) = system.process(self.pid) else {
+            return false;
+        };
+        if matches!(
+            process.status(),
+            sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+        ) {
+            return false;
+        }
+        process.start_time() == self.start_time
+    }
+
+    fn kill(&self, system: Option<&sysinfo::System>) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = system;
+            if let Some(pidfd) = &self.pidfd {
+                // A pidfd continues to identify the original process even
+                // after its numeric PID has been reused. Never fall back from
+                // an exited pidfd to signalling that numeric PID.
+                let _ = rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL);
+            } else if linux_process_start_ticks(self.pid) == Some(self.start_ticks)
+                && let Ok(raw_pid) = i32::try_from(self.pid.as_u32())
+                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+            {
+                // Older kernels may lack pidfds; require the observed birth
+                // identity immediately before the numeric-PID fallback.
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(system) = system
+            && self.matches_current(system)
+            && let Some(process) = system.process(self.pid)
+        {
+            let _ = process.kill();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct LinuxProcessObservation {
+    parent: sysinfo::Pid,
+    start_ticks: u64,
+    state: u8,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_snapshot() -> HashMap<sysinfo::Pid, LinuxProcessObservation> {
+    let mut snapshot = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return snapshot;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .map(sysinfo::Pid::from_u32)
+        else {
+            continue;
+        };
+        if let Some(process) = linux_process_observation(pid) {
+            snapshot.insert(pid, process);
+        }
+    }
+    snapshot
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_observation(pid: sysinfo::Pid) -> Option<LinuxProcessObservation> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_process_observation(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_process_observation(stat: &[u8]) -> Option<LinuxProcessObservation> {
+    // Read ancestry and birth from the same stat record. comm may contain
+    // whitespace, ')' and non-UTF-8 bytes; numeric fields follow its last ')'.
+    let fields_start = stat.iter().rposition(|byte| *byte == b')')? + 1;
+    let mut fields = stat[fields_start..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
+    let parent = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    // After state (field 3) and ppid (field 4), starttime is field 22.
+    let start_ticks = std::str::from_utf8(fields.nth(17)?).ok()?.parse().ok()?;
+    Some(LinuxProcessObservation {
+        parent: sysinfo::Pid::from_u32(parent),
+        start_ticks,
+        state,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_start_ticks(pid: sysinfo::Pid) -> Option<u64> {
+    linux_process_observation(pid).map(|process| process.start_ticks)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod process_tree_cleanup_tests {
+    use super::*;
+
+    struct ChildGuard(std::process::Child);
+
+    impl ChildGuard {
+        fn spawn() -> Self {
+            Self(
+                Command::new("/bin/sleep")
+                    .arg("300")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn identity fixture"),
+            )
+        }
+
+        fn observe(&self) -> ObservedProcess {
+            let pid = sysinfo::Pid::from_u32(self.0.id());
+            let observation = linux_process_observation(pid).expect("live process observation");
+            ObservedProcess::capture_linux(pid, observation).expect("capture birth identity")
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn retained_cleanup_rejects_stale_ancestry_and_birth_identity() {
+        let _guard = crate::jobs::process_test_guard();
+        let mut child = ChildGuard::spawn();
+        let pid = sysinfo::Pid::from_u32(child.0.id());
+        let mut stale = linux_process_observation(pid).expect("live process observation");
+        stale.start_ticks = stale.start_ticks.checked_add(1).expect("birth ticks");
+        assert!(ObservedProcess::capture_linux(pid, stale).is_none());
+        let mut cleanup = ProcessTreeCleanup::default();
+        cleanup.capture_linux_subtrees(&HashMap::from([(pid, stale)]), &[(pid, stale.start_ticks)]);
+        assert!(
+            cleanup.processes.is_empty(),
+            "stale ancestry must not pin a replacement"
+        );
+        drop(cleanup);
+
+        // Exercise the old-kernel fallback even when this host has pidfds.
+        let mut observed = child.observe();
+        observed.pidfd = None;
+        observed.start_ticks = observed.start_ticks.checked_add(1).expect("birth ticks");
+        drop(ProcessTreeCleanup {
+            processes: vec![observed],
+        });
+        assert!(
+            child.0.try_wait().expect("poll unrelated identity").is_none(),
+            "a different birth must not authorize numeric-PID signalling"
+        );
+
+        let mut observed = child.observe();
+        observed.pidfd = None;
+        drop(ProcessTreeCleanup {
+            processes: vec![observed],
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while child.0.try_wait().expect("reap owned identity").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the matching birth identity must still be terminated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn retained_cleanup_does_not_signal_a_reused_numeric_pid() {
+        let _guard = crate::jobs::process_test_guard();
+        let mut original = ChildGuard::spawn();
+        let mut observed = original.observe();
+        original.0.kill().expect("terminate original process");
+        original.0.wait().expect("reap original process");
+        let mut unrelated = ChildGuard::spawn();
+        let replacement = unrelated.observe();
+        // Simulate reuse without making the kernel recycle a PID. A retained
+        // pidfd must still target the exited original even when a numeric
+        // fallback would match the unrelated live child.
+        observed.pid = replacement.pid;
+        observed.start_ticks = if observed.pidfd.is_some() {
+            replacement.start_ticks
+        } else {
+            replacement.start_ticks.checked_add(1).expect("birth ticks")
+        };
+        observed.kill(None);
+        assert!(
+            unrelated.0.try_wait().expect("poll unrelated child").is_none(),
+            "an exited pidfd must never fall back to its numeric PID"
+        );
+    }
+
+    #[test]
+    fn linux_process_observation_handles_unusual_process_names() {
+        let mut stat = b"123 (odd ) \xff name) S 42".to_vec();
+        for field in 5..22 {
+            stat.extend_from_slice(format!(" {field}").as_bytes());
+        }
+        stat.extend_from_slice(b" 98765 0 0");
+        let observation = parse_linux_process_observation(&stat).expect("parse process stat");
+        assert_eq!(observation.parent, sysinfo::Pid::from_u32(42));
+        assert_eq!(observation.start_ticks, 98_765);
+        assert_eq!(observation.state, b'S');
+    }
+}
+
 fn kill_process_tree_with(pid: Option<u32>, signal: sysinfo::Signal, include_process_group: bool) {
     let Some(pid) = pid else {
         return;

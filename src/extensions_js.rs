@@ -6066,7 +6066,7 @@ fn runtime_package_resolution(
 fn npm_proxy_module_key(base: &str, spec: &str, mode: PackageMode) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(format!("{mode:?}\0{base}\0{spec}"));
-    format!("pijs-compat://npm/{digest:x}")
+    format!("pijs-compat://npm/{}", crate::package_manager::hex_encode(&digest))
 }
 
 struct ResolvedPackage {

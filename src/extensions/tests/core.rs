@@ -4696,7 +4696,9 @@ fn unavailable_prompt_denies_current_call_without_caching_a_user_decision() {
         interceptor: None,
     };
 
-    let first = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let first = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(
         first,
         (PolicyDecision::Deny, "prompt_unavailable".to_string())
@@ -4710,7 +4712,9 @@ fn unavailable_prompt_denies_current_call_without_caching_a_user_decision() {
         prompts: std::sync::Mutex::new(Vec::new()),
         value: json!({"allow": true, "persist": false}),
     }));
-    let recovered = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let recovered = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(
         recovered,
         (PolicyDecision::Allow, "prompt_user_allow".to_string())
@@ -4756,7 +4760,9 @@ fn one_shot_prompt_decision_is_not_reused_by_the_next_hostcall() {
     };
 
     for _ in 0..2 {
-        let decision = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+        let decision = run_async(async {
+            resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+        });
         assert_eq!(
             decision,
             (PolicyDecision::Allow, "prompt_user_allow".to_string())
@@ -4818,7 +4824,9 @@ fn only_remembered_persistent_prompt_decisions_survive_store_reopen() {
             "remember": false,
         }),
     }));
-    let once = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let once = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(once.0, PolicyDecision::Allow);
     assert_eq!(
         manager.cached_policy_prompt_decision("ext.scope", "exec"),
@@ -4839,7 +4847,9 @@ fn only_remembered_persistent_prompt_decisions_survive_store_reopen() {
             "remember": true,
         }),
     }));
-    let always = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let always = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(always.0, PolicyDecision::Deny);
     assert_eq!(
         manager.cached_policy_prompt_decision("ext.scope", "exec"),
@@ -4895,7 +4905,9 @@ fn persistent_prompt_storage_failure_is_reported_without_losing_session_fallback
         interceptor: None,
     };
 
-    let decision = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let decision = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(
         decision,
         (

@@ -974,6 +974,120 @@ export default function activate(pi) {{
     }
 }
 
+/// A reload retires the realm while its KDF requests are outstanding (#302).
+/// The new realm numbers its requests from 1 again, so its first request has
+/// the same identifier as the retired realm's first. It must get exactly its
+/// own result, without waiting on the retired work, and no callback of the
+/// retired realm may ever run.
+#[test]
+fn reload_with_outstanding_kdf_requests_delivers_only_to_the_new_realm() {
+    let errors = crypto_callback_errors();
+    let sentinel = format!("pi-crypto-callback-retired-{}", uuid::Uuid::new_v4());
+    let sentinel_json = serde_json::to_string(&sentinel).expect("callback sentinel JSON");
+    let harness = common::TestHarness::new("crypto_reload_outstanding");
+    let retired = format!(
+        r#"
+import {{ pbkdf2 }} from "node:crypto";
+export default function activate(pi) {{
+    pi.registerCommand("crypto-start-outstanding", {{
+        handler: async () => {{
+            let submitted = 0;
+            for (let i = 0; i < 8; i++) {{
+                pbkdf2("password", "salt-" + i, 200000, 32, "sha256", () => {{
+                    throw new Error({sentinel_json});
+                }});
+                submitted++;
+            }}
+            return {{ submitted }};
+        }},
+    }});
+}}
+"#
+    );
+    let manager = load_ext(&harness, &retired);
+    let submitted = common::run_async({
+        let manager = manager.clone();
+        async move {
+            manager
+                .execute_command("crypto-start-outstanding", "", 10_000)
+                .await
+                .expect("submit outstanding requests")
+        }
+    });
+    // Two workers per realm: most of the eight are still queued here.
+    assert_eq!(submitted["submitted"], 8, "{submitted}");
+
+    let replacement = harness.create_file(
+        "extensions/crypto_replacement.mjs",
+        br#"
+import { pbkdf2 } from "node:crypto";
+export default function activate(pi) {
+    let calls = 0;
+    pi.registerCommand("crypto-after-reload", {
+        handler: async () => {
+            const key = await new Promise((resolve, reject) => {
+                pbkdf2("password", "salt", 1, 16, "sha256", (error, value) => {
+                    calls++;
+                    if (error) reject(error);
+                    else resolve(value.toString("hex"));
+                });
+            });
+            return { key, calls };
+        },
+    });
+}
+"#,
+    );
+    let spec = JsExtensionLoadSpec::from_entry_path(&replacement).expect("replacement spec");
+    common::run_async({
+        let manager = manager.clone();
+        async move {
+            manager
+                .load_js_extensions(vec![spec])
+                .await
+                .expect("reload with requests outstanding");
+        }
+    });
+
+    let after_reload = |label: &str| {
+        let manager = manager.clone();
+        let result = common::run_async(async move {
+            manager
+                .execute_command("crypto-after-reload", "", 10_000)
+                .await
+        })
+        .unwrap_or_else(|error| panic!("{label}: the new realm's request failed: {error}"));
+        assert_eq!(
+            result["key"], "120fb6cffcf8b32c43e7225256c4f837",
+            "{label}: the new realm must receive its own result: {result}"
+        );
+        result
+    };
+    let first = after_reload("immediately after reload");
+    assert_eq!(first["calls"], 1, "{first}");
+
+    // Long enough for the retired realm's running derivations to finish, then
+    // pump the runtime again so any stray completion would be delivered now.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let second = after_reload("after the retired work finished");
+    assert_eq!(second["calls"], 2, "{second}");
+
+    let observed: Vec<String> = errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|message| message.contains(&sentinel))
+        .cloned()
+        .collect();
+    assert!(
+        observed.is_empty(),
+        "a callback of the retired realm ran: {observed:?}"
+    );
+    common::run_async(async move {
+        assert!(manager.shutdown(std::time::Duration::from_secs(2)).await);
+    });
+}
+
 #[test]
 fn async_kdf_validation_errors_throw_without_callback_delivery() {
     let result = eval_crypto(

@@ -755,15 +755,43 @@ fn explicit_package_scan_retains_substitutions_and_real_install_replaces_them() 
         "@fixture/missing",
         ModuleResolutionKind::Resolved,
     );
+    // The installed provider replaced the scan proxy. A scan realm still
+    // overlays builtin named imports (`node:os`, `node:path`, `node:fs` here):
+    // an overlay can stand in for a missing export, so those stay recorded as
+    // substitutions and a scan observation alone never establishes support.
+    for record in &installed.records {
+        assert!(
+            record.kind == ModuleResolutionKind::Resolved
+                || (record.specifier.starts_with("node:")
+                    && record.recipe.as_deref() == Some("builtin_named_export_overlay_v1")),
+            "installed provider must replace scan proxies in the fresh realm: {installed:?}"
+        );
+    }
+    assert!(common::run_async(async move {
+        manager.shutdown(Duration::from_secs(3)).await
+    }));
+
+    // Support is established without compatibility scanning: the same
+    // extension and its installed dependency in a production realm.
+    let (manager, runtime) = package_runtime(&harness, RepairMode::Off, false);
+    load_and_verify(&manager, &spec.entry_path);
+    assert_eq!(dispatch_result(manager.clone()), "real:21");
+    let production = package_resolution_snapshot(&runtime);
+    assert!(production.complete, "{production:?}");
+    package_resolution_record(
+        &production,
+        &spec,
+        "@fixture/missing",
+        ModuleResolutionKind::Resolved,
+    );
     assert!(
-        installed
-            .records
-            .iter()
-            .all(|record| record.kind == ModuleResolutionKind::Resolved),
-        "installed provider must replace scan proxies in the fresh realm: {installed:?}"
+        production.records.iter().all(|record| {
+            record.kind == ModuleResolutionKind::Resolved && !record.compatibility_scan
+        }),
+        "{production:?}"
     );
     let report = PreflightReport::from_findings(spec.extension_id, Vec::new())
-        .with_module_resolution(installed);
+        .with_module_resolution(production);
     assert_eq!(report.verdict, PreflightVerdict::Pass);
     assert!(common::run_async(async move {
         manager.shutdown(Duration::from_secs(3)).await

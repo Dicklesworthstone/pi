@@ -38,6 +38,18 @@ impl CompatibilityScanner {
     }
 
     pub fn scan_path(&self, path: &Path) -> Result<CompatLedger> {
+        self.scan_path_with_packages(path).map(|(ledger, _)| ledger)
+    }
+
+    /// [`Self::scan_path`], plus every external package the sources import or
+    /// require, with its evidence: a bare specifier that is neither a Node
+    /// builtin nor covered by a rewrite or forbidden rule. Path-based
+    /// preflight checks that each one resolves inside the extension source
+    /// root. They are not part of the serialized ledger or its schema.
+    pub fn scan_path_with_packages(
+        &self,
+        path: &Path,
+    ) -> Result<(CompatLedger, BTreeMap<String, Vec<CompatEvidence>>)> {
         let files = collect_js_like_files(path)?;
         self.scan_files(&files)
     }
@@ -46,15 +58,29 @@ impl CompatibilityScanner {
         self.scan_path(&self.root)
     }
 
-    fn scan_files(&self, files: &[PathBuf]) -> Result<CompatLedger> {
+    fn scan_files(
+        &self,
+        files: &[PathBuf],
+    ) -> Result<(CompatLedger, BTreeMap<String, Vec<CompatEvidence>>)> {
         let mut caps: BTreeMap<(String, String, String), Vec<CompatEvidence>> = BTreeMap::new();
         let mut rewrites: BTreeMap<(String, String), Vec<CompatEvidence>> = BTreeMap::new();
         let mut forbidden: BTreeMap<(String, String, String), Vec<CompatEvidence>> =
             BTreeMap::new();
         let mut flagged: BTreeMap<(String, String, String), Vec<CompatEvidence>> = BTreeMap::new();
+        let mut packages: BTreeMap<String, Vec<CompatEvidence>> = BTreeMap::new();
 
         for path in files {
-            self.scan_file(path, &mut caps, &mut rewrites, &mut forbidden, &mut flagged)?;
+            self.scan_file(
+                path,
+                &mut caps,
+                &mut rewrites,
+                &mut forbidden,
+                &mut flagged,
+                &mut packages,
+            )?;
+        }
+        for evidence in packages.values_mut() {
+            sort_evidence(evidence);
         }
 
         let capabilities = caps
@@ -116,15 +142,17 @@ impl CompatibilityScanner {
             })
             .collect();
 
-        Ok(CompatLedger {
+        let ledger = CompatLedger {
             schema: COMPAT_LEDGER_SCHEMA_VERSION.to_string(),
             capabilities,
             rewrites,
             forbidden,
             flagged,
-        })
+        };
+        Ok((ledger, packages))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_file(
         &self,
         path: &Path,
@@ -132,6 +160,7 @@ impl CompatibilityScanner {
         rewrites: &mut BTreeMap<(String, String), Vec<CompatEvidence>>,
         forbidden: &mut BTreeMap<(String, String, String), Vec<CompatEvidence>>,
         flagged: &mut BTreeMap<(String, String, String), Vec<CompatEvidence>>,
+        packages: &mut BTreeMap<String, Vec<CompatEvidence>>,
     ) -> Result<()> {
         let content = fs::read_to_string(path).map_err(|err| {
             Error::extension(format!(
@@ -169,7 +198,7 @@ impl CompatibilityScanner {
             let markers = Self::detect_scan_markers(scan_text);
             if markers & (MARKER_IMPORT | MARKER_REQUIRE) != 0 {
                 Self::scan_imports_in_line(
-                    &rel, line_no, scan_text, caps, rewrites, forbidden, flagged,
+                    &rel, line_no, scan_text, caps, rewrites, forbidden, flagged, packages,
                 );
             }
 
@@ -241,15 +270,16 @@ impl CompatibilityScanner {
         rewrites: &mut BTreeMap<(String, String), Vec<CompatEvidence>>,
         forbidden: &mut BTreeMap<(String, String, String), Vec<CompatEvidence>>,
         flagged: &mut BTreeMap<(String, String, String), Vec<CompatEvidence>>,
+        packages: &mut BTreeMap<String, Vec<CompatEvidence>>,
     ) {
-        for (specifier, column) in extract_import_specifiers(text) {
+        let specifiers = extract_import_specifiers(text)
+            .into_iter()
+            .chain(extract_require_specifiers(text));
+        for (specifier, column) in specifiers {
             let evidence = CompatEvidence::new(file.to_string(), line, column, text.to_string());
-            Self::classify_import(&specifier, evidence, caps, rewrites, forbidden, flagged);
-        }
-
-        for (specifier, column) in extract_require_specifiers(text) {
-            let evidence = CompatEvidence::new(file.to_string(), line, column, text.to_string());
-            Self::classify_import(&specifier, evidence, caps, rewrites, forbidden, flagged);
+            Self::classify_import(
+                &specifier, evidence, caps, rewrites, forbidden, flagged, packages,
+            );
         }
     }
 
@@ -261,6 +291,7 @@ impl CompatibilityScanner {
         rewrites: &mut BTreeMap<(String, String), Vec<CompatEvidence>>,
         forbidden: &mut BTreeMap<(String, String, String), Vec<CompatEvidence>>,
         flagged: &mut BTreeMap<(String, String, String), Vec<CompatEvidence>>,
+        packages: &mut BTreeMap<String, Vec<CompatEvidence>>,
     ) {
         let specifier = specifier.trim();
         if specifier.is_empty() {
@@ -308,6 +339,11 @@ impl CompatibilityScanner {
                     "No extc rewrite contract entry; replace with pi APIs or add a generic rewrite rule."
                         .to_string(),
                 ))
+                .or_default()
+                .push(evidence);
+        } else if is_bare_package_specifier(specifier) {
+            packages
+                .entry(specifier.to_string())
                 .or_default()
                 .push(evidence);
         }
@@ -869,6 +905,13 @@ fn rewrite_target_and_caps(
         )),
         _ => None,
     }
+}
+
+/// A specifier that names a package: not relative, absolute, a package
+/// subpath import (`#x`) or a scheme (`node:`, `file:`). The same reading as
+/// path-based preflight's package check.
+fn is_bare_package_specifier(specifier: &str) -> bool {
+    !specifier.starts_with(['.', '/', '\\', '#']) && !specifier.contains(':')
 }
 
 fn looks_like_node_builtin(module_root: &str) -> bool {

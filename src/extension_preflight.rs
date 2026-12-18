@@ -660,10 +660,10 @@ impl<'a> PreflightAnalyzer<'a> {
         }
 
         let scanner = CompatibilityScanner::new(path.to_path_buf());
-        let scan_result = scanner.scan_path(path);
+        let scan_result = scanner.scan_path_with_packages(path);
 
-        let ledger = match scan_result {
-            Ok(ledger) => ledger,
+        let (ledger, packages) = match scan_result {
+            Ok(scanned) => scanned,
             Err(err) => {
                 return PreflightReport::from_findings(
                     ext_id,
@@ -688,7 +688,7 @@ impl<'a> PreflightAnalyzer<'a> {
         let mut findings = Vec::new();
 
         // 1. Check module imports for compatibility
-        Self::check_module_findings(&ledger, path, &mut findings);
+        Self::check_module_findings(&ledger, &packages, path, &mut findings);
 
         // 2. Check capability requirements against policy
         self.check_capability_findings(&ledger, &mut findings);
@@ -804,12 +804,24 @@ impl<'a> PreflightAnalyzer<'a> {
 
     fn check_module_findings(
         ledger: &crate::extensions::CompatLedger,
+        packages: &BTreeMap<String, Vec<crate::extensions::CompatEvidence>>,
         source_path: &Path,
         findings: &mut Vec<PreflightFinding>,
     ) {
         // Preserve importer locations: nested packages can resolve the same
         // specifier to different dependency trees.
         let mut seen_modules: BTreeSet<(String, Option<(String, usize)>)> = BTreeSet::new();
+
+        // External packages. The ledger records only builtins and rewritten
+        // modules, so without these a missing npm dependency raised no finding.
+        for (specifier, evidence) in packages {
+            for evidence in evidence {
+                seen_modules.insert((
+                    specifier.clone(),
+                    Some((evidence.file.clone(), evidence.line)),
+                ));
+            }
+        }
 
         // From rewrites — these are imports that have rewrite rules
         for rw in &ledger.rewrites {

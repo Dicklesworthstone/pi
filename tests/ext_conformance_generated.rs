@@ -3100,19 +3100,35 @@ fn conformance_merge_shard_reports() {
         0.0
     };
 
+    // Computed outside `json!`: the macro reads a leading `[` in value position
+    // as a JSON array literal, so a method chain on an array does not compile.
+    let module_resolution_counts = ["resolved", "substituted", "failed", "unexecuted"]
+        .into_iter()
+        .map(|status| {
+            let count = all_results
+                .iter()
+                .filter(|result| {
+                    result
+                        .get("module_resolution")
+                        .and_then(|evidence| evidence.get("status"))
+                        .and_then(Value::as_str)
+                        .filter(|recorded| {
+                            matches!(
+                                *recorded,
+                                "resolved" | "substituted" | "failed" | "unexecuted"
+                            )
+                        })
+                        .unwrap_or("unexecuted")
+                        == status
+                })
+                .count();
+            (status, count)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
     let merged = serde_json::json!({
         "schema": "pi.ext.conformance_merged_report.v1",
         "evidence_scope": "registration_only",
-        "module_resolution_counts": ["resolved", "substituted", "failed", "unexecuted"]
-            .into_iter()
-            .map(|status| (status, all_results.iter().filter(|result| {
-                result.get("module_resolution")
-                    .and_then(|evidence| evidence.get("status"))
-                    .and_then(Value::as_str)
-                    .filter(|status| matches!(*status, "resolved" | "substituted" | "failed" | "unexecuted"))
-                    .unwrap_or("unexecuted") == status
-            }).count()))
-            .collect::<std::collections::BTreeMap<_, _>>(),
+        "module_resolution_counts": module_resolution_counts,
         "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         "shards_merged": shard_files.len(),
         "shard_total": shard_total,

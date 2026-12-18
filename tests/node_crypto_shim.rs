@@ -1524,6 +1524,91 @@ fn crypto_capabilities_describe_actual_provider_and_are_deeply_immutable() {
     );
 }
 
+/// Claimed support is checked against behavior, not against a snapshot (#303).
+/// Every operation `getCryptoCapabilities()` declares needs a probe here. One
+/// declared supported must work; one declared unsupported must throw the code
+/// it declares. A callable stub that claims support fails this, even though it
+/// imports and has the right type. `NodeBuffer`, `sign` and `verify` are
+/// reached only after key generation succeeds, so the same probe also runs in
+/// the bare context that has no native provider.
+const CAPABILITY_BEHAVIOR_PROBE: &str = r#"(() => {
+    const probes = {
+        generateKeyPairSync: () => {
+            const pair = crypto.generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+                privateKeyEncoding: { type: "pkcs8", format: "pem" },
+            });
+            const data = NodeBuffer.from("pi-capability-probe");
+            const signature = crypto.sign(null, data, pair.privateKey);
+            return crypto.verify(null, data, pair.publicKey, signature)
+                && !crypto.verify(null, NodeBuffer.from("other"), pair.publicKey, signature);
+        },
+        publicEncrypt: () => crypto.publicEncrypt("unused", "probe") !== undefined,
+        privateDecrypt: () => crypto.privateDecrypt("unused", "probe") !== undefined,
+    };
+    const operations = crypto.getCryptoCapabilities().operations;
+    return JSON.stringify(Object.keys(operations).map(name => {
+        const declared = operations[name];
+        const row = {
+            name, supported: declared.supported, declaredCode: declared.code,
+            probed: typeof probes[name] === "function",
+        };
+        if (!row.probed) return row;
+        try {
+            row.works = probes[name]() === true;
+        } catch (error) {
+            row.works = false;
+            row.code = error.code ?? null;
+        }
+        return row;
+    }));
+})()"#;
+
+/// Check the probe's rows; returns whether key generation was declared supported.
+fn assert_declared_capabilities_match_behavior(label: &str, result: &str) -> bool {
+    let rows: serde_json::Value = serde_json::from_str(result)
+        .unwrap_or_else(|error| panic!("{label}: invalid probe result {result:?}: {error}"));
+    let rows = rows.as_array().expect("capability rows");
+    assert!(!rows.is_empty(), "{label}: {result}");
+    for row in rows {
+        assert_eq!(
+            row["probed"], true,
+            "{label}: every declared operation needs a behavior probe: {row}"
+        );
+        if row["supported"] == true {
+            assert_eq!(
+                row["works"], true,
+                "{label}: declared supported, does not work: {row}"
+            );
+        } else {
+            assert_eq!(row["works"], false, "{label}: {row}");
+            assert!(row["code"].is_string(), "{label}: {row}");
+            assert_eq!(
+                row["code"], row["declaredCode"],
+                "{label}: an unsupported operation must throw its declared code: {row}"
+            );
+        }
+    }
+    rows.iter()
+        .find(|row| row["name"] == "generateKeyPairSync")
+        .is_some_and(|row| row["supported"] == true)
+}
+
+#[test]
+fn every_declared_crypto_capability_matches_behavior() {
+    let with_provider = eval_crypto(CAPABILITY_BEHAVIOR_PROBE);
+    let without_provider = eval_crypto_without_hostcalls(CAPABILITY_BEHAVIOR_PROBE);
+    // The two runs must differ on key generation, or the second proves nothing.
+    assert!(assert_declared_capabilities_match_behavior(
+        "with the native provider",
+        &with_provider
+    ));
+    assert!(!assert_declared_capabilities_match_behavior(
+        "without native hostcalls",
+        &without_provider
+    ));
+}
+
 #[test]
 fn key_generation_rejects_unsupported_inputs_without_disclosing_them() {
     let result = eval_crypto(

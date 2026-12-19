@@ -1108,17 +1108,22 @@ fn acknowledged_audio_bills_survive_dropping_before_the_terminator() {
                     )
                     .await
                     .unwrap();
-                let mut saw_end = false;
+                // The one frame carries the text, `finish_reason: stop` and
+                // the bill, and is processed whole before its events are
+                // delivered. A text-only stop is sealed at `[DONE]` (#305), so
+                // the frame's TextDelta, not a TextEnd, is the last event
+                // before the terminator: drop there.
+                let mut saw_frame = false;
                 for _ in 0..8 {
                     if matches!(
                         output.next().now_or_never().unwrap().unwrap().unwrap(),
-                        StreamEvent::TextEnd { .. }
+                        StreamEvent::TextDelta { .. }
                     ) {
-                        saw_end = true;
+                        saw_frame = true;
                         break;
                     }
                 }
-                assert!(saw_end);
+                assert!(saw_frame);
                 drop(output);
                 assert!(observation.dropped.load(Ordering::SeqCst));
                 let expected = if matches!(evidence, AudioEvidence::Zero) {

@@ -179,7 +179,12 @@ fn finish_completion(
     if let Some(error) = validation_error {
         state.record_error(error.to_string());
     }
-    if refused && state.finalized && state.partial.stop_reason == StopReason::Stop {
+    // A text-only stop is sealed by `finish_response` below (#305), so a
+    // deferred stop is as final here as a sealed one.
+    if refused
+        && (state.finalized || state.stop_deferred)
+        && state.partial.stop_reason == StopReason::Stop
+    {
         state.partial.stop_reason = StopReason::Refusal;
     }
     state.finish_response();

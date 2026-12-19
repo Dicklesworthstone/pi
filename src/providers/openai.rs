@@ -1297,6 +1297,12 @@ where
     done: bool,
     /// Block-end events and strict tool arguments have been finalized once.
     finalized: bool,
+    /// A text-only reply's finish_reason=stop arrived; sealing waits for
+    /// [DONE] because some gateways send the stop before the text (#305).
+    stop_deferred: bool,
+    /// Text or reasoning arrived after that stop. It is kept as text and can
+    /// never become a recovered tool call.
+    text_after_stop: bool,
     /// Consecutive WriteZero errors seen without a successful event in between.
     transient_error_count: usize,
     /// Shared by wire reads and queued event delivery across next() calls.
@@ -1524,6 +1530,8 @@ where
             started: false,
             done: false,
             finalized: false,
+            stop_deferred: false,
+            text_after_stop: false,
             transient_error_count: 0,
             ready_work_since_yield: 0,
             audio_input_in_request: false,
@@ -1557,8 +1565,11 @@ where
 
     fn process_chunk(&mut self, chunk: OpenAIStreamChunk, response_complete: bool) -> Result<()> {
         let selected = select_primary_choice(chunk.choices, |choice| choice.index);
+        // A deferred stop (#305) has seen its finish reason as surely as a
+        // sealed one, so usage after it is the final report either way.
         let authoritative_usage = response_complete
             || self.finalized
+            || self.stop_deferred
             || matches!(&selected, Ok(Some(choice)) if choice.finish_reason.is_some());
 
         // Handle usage in final chunk
@@ -1752,7 +1763,10 @@ where
         // Some hosts send the same call through both text and the native lane.
         // Native deltas are authoritative, even if they arrived after the text.
         // Interrupted/refused/failed responses never gain executable calls.
+        // Text that arrived after finish_reason=stop is kept as text only: a
+        // reply that had ended cannot gain an executable call (#305).
         let recover_calls = !native_calls
+            && !self.text_after_stop
             && matches!(
                 self.partial.stop_reason,
                 StopReason::Stop | StopReason::ToolUse
@@ -1875,6 +1889,7 @@ where
         // A closed transport is not sufficient: both a complete JSON body and
         // an SSE [DONE] need a choice's finish_reason before tools can execute.
         if !self.finalized
+            && !self.stop_deferred
             && matches!(
                 self.partial.stop_reason,
                 StopReason::Stop | StopReason::ToolUse | StopReason::Length
@@ -1934,6 +1949,35 @@ where
     #[allow(clippy::too_many_lines)]
     fn process_choice(&mut self, choice: OpenAIChoice) {
         let mut delta = choice.delta;
+        if self.stop_deferred && !self.finalized {
+            // A deferred text-only stop still accepts text, which some
+            // gateways send after it (#305). It never accepts a tool call or a
+            // different finish reason: those would change an ended reply.
+            let late_tool_call = delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty());
+            let other_reason = choice
+                .finish_reason
+                .as_deref()
+                .is_some_and(|reason| reason != "stop");
+            if late_tool_call || other_reason {
+                self.record_error(
+                    "OpenAI sent a tool call or another finish reason after finish_reason=stop"
+                        .to_string(),
+                );
+                self.finalize_content();
+                return;
+            }
+            self.text_after_stop |= delta
+                .content
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+                || delta
+                    .reasoning_content
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty());
+        }
         if self.finalized {
             if matches!(
                 choice.finish_reason.as_deref(),
@@ -2182,7 +2226,16 @@ where
                         .record_error("OpenAI returned an unsupported finish reason".to_string()),
                 }
             }
-            self.finalize_content();
+            // Some OpenAI-compatible gateways send finish_reason=stop before
+            // the reply's text (#305). A text-only stop waits for [DONE], which
+            // seals every successful response anyway. A tool batch, a
+            // truncation or a failure is sealed here, as the terminal tool
+            // proof requires.
+            if self.partial.stop_reason == StopReason::Stop && self.tool_calls.is_empty() {
+                self.stop_deferred = true;
+            } else {
+                self.finalize_content();
+            }
         }
     }
 }
@@ -6618,6 +6671,12 @@ mod tests {
             while let Some(item) = state.event_source.next().await {
                 let msg = item.expect("SSE event");
                 if msg.data == "[DONE]" {
+                    // Production seals at [DONE] through finish_response; a
+                    // deferred text-only stop (#305) is sealed there, not at
+                    // its finish frame.
+                    if state.stop_deferred {
+                        state.finalize_content();
+                    }
                     out.extend(state.pending_events.drain(..));
                     let reason = state.partial.stop_reason;
                     out.push(StreamEvent::Done {

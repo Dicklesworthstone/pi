@@ -621,3 +621,88 @@ fn captured_tail_respects_thinking_and_quoted_think_tags() {
     assert_eq!(calls[0].name, "read");
     assert_eq!(visible(&message), format!("{quoted}{reasoning}"));
 }
+
+// #305: some OpenAI-compatible gateways send finish_reason=stop in an empty
+// frame before the reply text. A text-only stop waits for [DONE]; a reply
+// that had ended may still gain text, never a tool call or another reason.
+
+#[test]
+fn text_after_a_bare_stop_is_kept_until_done_issue_305() {
+    let mut state = state("openai", "gpt-test");
+    feed(&mut state, &json!({}), Some("stop"));
+    feed(&mut state, &json!({"content": "late "}), None);
+    feed(&mut state, &json!({"content": "text"}), None);
+    let (events, message) = finish(state);
+    assert_eq!(
+        message.stop_reason,
+        StopReason::Stop,
+        "{:?}",
+        message.error_message
+    );
+    assert_eq!(visible(&message), "late text");
+    assert!(events.iter().any(
+        |event| matches!(event, StreamEvent::TextEnd { content, .. } if content == "late text")
+    ));
+}
+
+#[test]
+fn an_ordinary_stop_still_seals_with_the_same_text_issue_305() {
+    let mut state = state("openai", "gpt-test");
+    feed(&mut state, &json!({"content": "hello"}), None);
+    feed(&mut state, &json!({}), Some("stop"));
+    let (_, message) = finish(state);
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    assert_eq!(visible(&message), "hello");
+}
+
+#[test]
+fn a_tool_call_after_a_stop_is_rejected_issue_305() {
+    let mut state = state("openai", "gpt-test");
+    feed(&mut state, &json!({"content": "done"}), Some("stop"));
+    feed(
+        &mut state,
+        &json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]}),
+        None,
+    );
+    let (_, message) = finish(state);
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert!(calls(&message).is_empty());
+}
+
+#[test]
+fn another_finish_reason_after_a_stop_is_rejected_issue_305() {
+    for reason in ["tool_calls", "length", "content_filter"] {
+        let mut state = state("openai", "gpt-test");
+        feed(&mut state, &json!({"content": "done"}), Some("stop"));
+        feed(&mut state, &json!({}), Some(reason));
+        let (_, message) = finish(state);
+        assert_eq!(message.stop_reason, StopReason::Error, "{reason}");
+    }
+}
+
+#[test]
+fn markup_after_a_stop_never_becomes_a_tool_call_issue_305() {
+    let mut state = deepseek_state();
+    feed(&mut state, &json!({}), Some("stop"));
+    feed(
+        &mut state,
+        &json!({"content": template_call("read", &json!({"path": "a"}))}),
+        None,
+    );
+    let (_, message) = finish(state);
+    assert!(calls(&message).is_empty(), "{message:?}");
+    assert_ne!(message.stop_reason, StopReason::ToolUse);
+}
+
+#[test]
+fn markup_before_the_stop_still_recovers_issue_305() {
+    let mut state = deepseek_state();
+    feed(
+        &mut state,
+        &json!({"content": template_call("read", &json!({"path": "a"}))}),
+        None,
+    );
+    feed(&mut state, &json!({}), Some("stop"));
+    let (_, message) = finish(state);
+    assert_eq!(calls(&message).len(), 1);
+}

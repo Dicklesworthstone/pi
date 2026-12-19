@@ -1954,7 +1954,22 @@ where
                     _ => StopReason::Stop,
                 };
             }
-            self.finalize_content();
+            // Do not seal the response here.
+            //
+            // The stream loop above states the contract: final usage may follow
+            // `finish_reason`, so only `[DONE]` seals the response and releases its
+            // source. Calling `finalize_content()` on the `finish_reason` chunk sets
+            // `finalized`, so every content chunk that follows hits the `if self.finalized`
+            // guard in `process_choice`, is reported as
+            // "OpenAI sent content after a terminal finish reason", and is dropped —
+            // which fails the whole turn.
+            //
+            // OpenAI's own API never emits content after `finish_reason`, but some
+            // OpenAI-compatible gateways do: against a DeepSeek-backed gateway we
+            // observed `finish_reason: stop` in the first chunk followed by the full
+            // response in roughly 20% of requests. Record `stop_reason` here and let
+            // `finish_response()` seal on `[DONE]`, so late content is still accumulated
+            // and delivered once, complete.
         }
     }
 }
